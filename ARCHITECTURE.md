@@ -53,9 +53,12 @@ Linear conversations may reuse a warm Claude Code process. Only exact linear
 continuations reuse one. Branches, edits, configuration changes, errors, and
 tool-use boundaries fall back to a fresh process, which replays Pi's full
 conversation. At most two processes are retained, and no process is retained
-for more than five minutes. Idle and one-shot workers get a short window to
-exit on stdin EOF so Claude Code can clean up its session socket. Cancellation
-and failed turns terminate the process tree immediately.
+for more than five minutes. Conversation workers use the shared Pi agent
+runtime for process launch, JSON-line writes, and bounded stderr diagnostics.
+Idle and one-shot workers close stdin first so Claude Code can clean up its
+session socket; cancellation and failed turns terminate the worker immediately.
+Claude-specific command shims, transcript replay, the relay, and tool execution
+policy stay in this extension. Auth and discovery keep their existing launchers.
 
 ## Local turn relay
 

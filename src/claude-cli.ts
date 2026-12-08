@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
 import { spawn, type ChildProcess } from "node:child_process";
 import { registerSessionResourceCleanup } from "@earendil-works/pi-ai";
+import { startAgentProcess, type AgentProcess } from "@juanbenjumea/pi-agent-runtime";
 import { TurnRelay } from "./turn-relay.ts";
 import { usageCreditsAllowed, usageCreditsChargeError, type RateLimitInfo } from "./billing.ts";
 import { envFlagEnabled } from "./env.ts";
@@ -433,18 +434,23 @@ function powershellLiteral(value: string): string {
   return `'${value.replace(/'/gu, "''")}'`;
 }
 
-/**
- * Launch a configured `.ps1` Claude Code command through a noninteractive
- * PowerShell. The script text travels as `-EncodedCommand` so the Windows
- * command line parser never sees the scripts' arguments.
- */
-function spawnPowerShellScript(
-  command: string,
-  args: string[],
-  options: Parameters<typeof spawn>[2],
-): ChildProcess {
-  const shell = resolvePowerShell(options?.env ?? process.env);
-  // `-Command` collapses a script's exit code to 0 or 1, so forward it explicitly.
+interface CommandInvocation {
+  command: string;
+  args: string[];
+  windowsVerbatimArguments?: true;
+}
+
+/** Resolve vendor-configured Windows shims without delegating quoting to a shell. */
+function commandInvocation(command: string, args: string[], env: NodeJS.ProcessEnv): CommandInvocation {
+  if (process.platform !== "win32") return { command, args };
+  if (/\.(?:cmd|bat)$/iu.test(command)) {
+    const comspec = envValue(env, "COMSPEC") || process.env.COMSPEC || "cmd.exe";
+    const line = `"${[escapeCmdCommand(command), ...args.map(escapeCmdArgument)].join(" ")}"`;
+    return { command: comspec, args: ["/d", "/s", "/c", line], windowsVerbatimArguments: true };
+  }
+  if (!/\.ps1$/iu.test(command)) return { command, args };
+
+  // -EncodedCommand avoids Windows argument reparsing; preserve the script exit code.
   const script = [
     [`& ${powershellLiteral(command)}`, ...args.map(powershellLiteral)].join(" "),
     "$ok = $?",
@@ -452,31 +458,19 @@ function spawnPowerShellScript(
     "if (-not $ok) { exit 1 }",
   ].join("; ");
   const encoded = Buffer.from(script, "utf16le").toString("base64");
-  return spawn(
-    shell,
-    ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
-    options,
-  );
+  return {
+    command: resolvePowerShell(env),
+    args: ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+  };
 }
 
-/**
- * Spawn Claude Code. `.cmd`/`.bat` shims need a cmd.exe command line that is
- * escaped once and passed verbatim; `.ps1` needs a PowerShell host. Native
- * executables (and every POSIX command) are spawned directly.
- */
-export function spawnCommand(
-  command: string,
-  args: string[],
-  options: Parameters<typeof spawn>[2],
-): ChildProcess {
-  if (process.platform !== "win32") return spawn(command, args, options);
-  if (/\.(?:cmd|bat)$/iu.test(command)) {
-    const comspec = envValue(options?.env ?? {}, "COMSPEC") || process.env.COMSPEC || "cmd.exe";
-    const line = `"${[escapeCmdCommand(command), ...args.map(escapeCmdArgument)].join(" ")}"`;
-    return spawn(comspec, ["/d", "/s", "/c", line], { ...options, windowsVerbatimArguments: true });
-  }
-  if (/\.ps1$/iu.test(command)) return spawnPowerShellScript(command, args, options);
-  return spawn(command, args, options);
+/** Status and discovery still own their native capture and launch. */
+export function spawnCommand(command: string, args: string[], options: Parameters<typeof spawn>[2]): ChildProcess {
+  const invocation = commandInvocation(command, args, options?.env ?? process.env);
+  return spawn(invocation.command, invocation.args, {
+    ...options,
+    ...(invocation.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+  });
 }
 
 function childExit(child: ChildProcess): Promise<number> {
@@ -609,17 +603,6 @@ function processEnvironment(
   }
   if (typeof extraBody.max_tokens === "number") env.CLAUDE_CODE_MAX_OUTPUT_TOKENS = String(extraBody.max_tokens);
   return env;
-}
-
-/** Writes a frame stamped with a fresh uuid, which Claude Code echoes back on that frame's result. */
-async function writeFrame(child: ChildProcess, frame: NativeFrame): Promise<string> {
-  const stdin = child.stdin;
-  if (!stdin?.writable) throw new Error("Claude Code stdin closed during history replay");
-  const uuid = randomUUID();
-  await new Promise<void>((resolve, reject) => {
-    stdin.write(`${JSON.stringify({ ...frame, uuid })}\n`, (error) => error ? reject(error) : resolve());
-  });
-  return uuid;
 }
 
 /** True when the result names user messages and this turn's frame is not one of them. */
@@ -1003,24 +986,16 @@ class ClaudeProcess {
   private closed = false;
   private closing?: Promise<void>;
   private delivered = false;
-  private stderr = "";
 
   private constructor(
     readonly fingerprint: string,
     private readonly root: string,
-    private readonly child: ChildProcess,
+    private readonly child: AgentProcess,
     private readonly relay: TurnRelay,
     private readonly queue: AsyncQueue<NativeOutputEvent>,
     private readonly readTask: Promise<void>,
-    private readonly exitOutcome: Promise<{ code?: number; error?: Error }>,
     private readonly timeoutMs: number,
-  ) {
-    // A write callback receives its own error; a late EPIPE must not become
-    // an unhandled stream event when a worker exits between writes.
-    child.stdin?.on("error", () => {});
-    child.stderr?.setEncoding("utf8");
-    child.stderr?.on("data", (chunk: string) => (this.stderr = (this.stderr + chunk).slice(-65_536)));
-  }
+  ) {}
 
   static async create(input: RunClaudeInput, plan: ClaudeLaunchPlan): Promise<ClaudeProcess> {
     input.signal?.throwIfAborted();
@@ -1031,7 +1006,7 @@ class ClaudeProcess {
     const settingsPath = join(root, "settings.json");
     const systemPath = join(root, "system.md");
     const inertMcpPath = fileURLToPath(new URL("./inert-mcp.mjs", import.meta.url));
-    let child: ChildProcess | undefined;
+    let child: AgentProcess | undefined;
     let relay: TurnRelay | undefined;
 
     try {
@@ -1080,17 +1055,18 @@ class ClaudeProcess {
         JSON.stringify(mcp),
       ];
 
-      child = spawnCommand(command, args, {
+      const invocation = commandInvocation(command, args, env);
+      child = startAgentProcess(invocation.command, invocation.args, {
         // Claude Code tells the model its process cwd. Keep transport files
         // private while exposing Pi's real working directory to the model.
         cwd: input.cwd ?? process.cwd(),
         env,
-        detached: process.platform !== "win32",
-        windowsHide: true,
-        stdio: ["pipe", "pipe", "pipe"],
+        signal: input.signal,
+        stderrTailBytes: 65_536,
+        windowsVerbatimArguments: invocation.windowsVerbatimArguments,
       });
       const queue = new AsyncQueue<NativeOutputEvent>();
-      const reader = createInterface({ input: child.stdout!, crlfDelay: Infinity });
+      const reader = createInterface({ input: child.stdout, crlfDelay: Infinity });
       const readTask = (async () => {
         try {
           for await (const line of reader) {
@@ -1106,22 +1082,17 @@ class ClaudeProcess {
           queue.end(error instanceof Error ? error : new Error(String(error)));
         }
       })();
-      const exitOutcome = childExit(child).then(
-        (code) => ({ code }),
-        (error: unknown) => ({ error: error instanceof Error ? error : new Error(String(error)) }),
-      );
-      return new ClaudeProcess(plan.fingerprint, root, child, relay, queue, readTask, exitOutcome, plan.timeoutMs);
+      return new ClaudeProcess(plan.fingerprint, root, child, relay, queue, readTask, plan.timeoutMs);
     } catch (error) {
       relay?.abort();
-      if (child && child.exitCode === null) killProcessTree(child);
-      await relay?.close();
+      await Promise.allSettled([child?.stop({ graceful: false }), relay?.close()]);
       await rm(root, { recursive: true, force: true });
       throw error;
     }
   }
 
   isAlive(): boolean {
-    return !this.closed && this.child.exitCode === null && this.child.signalCode === null && !!this.child.stdin?.writable;
+    return !this.closed && this.child.writable;
   }
 
   isExpired(now = Date.now()): boolean {
@@ -1185,10 +1156,7 @@ class ClaudeProcess {
       input.betas,
     );
 
-    const abort = () => {
-      this.relay.abort();
-      this.closeNow();
-    };
+    const abort = () => { void this.close(true).catch(() => {}); };
     input.signal?.addEventListener("abort", abort, { once: true });
     const assistants: NativeMessage[] = [];
     let result: NativeResult | undefined;
@@ -1199,7 +1167,10 @@ class ClaudeProcess {
     try {
       const frames = continuation ? input.frames.slice(-1) : input.frames;
       for (const frame of frames) {
-        const uuid = await writeFrame(this.child, frame);
+        const uuid = randomUUID();
+        const deadline = AbortSignal.timeout(this.timeoutMs);
+        const signal = input.signal ? AbortSignal.any([input.signal, deadline]) : deadline;
+        await this.child.write({ ...frame, uuid }, { signal });
         if (frame.shouldQuery === false) {
           for (;;) {
             const event = await this.queue.next(input.signal, this.timeoutMs);
@@ -1271,8 +1242,9 @@ class ClaudeProcess {
       // Native error assistants are not collected; report their text instead of "Incomplete".
       if (!message && nativeError) throw new Error(`Claude Code API error: ${nativeError}`);
       if (!message || !sawMessageStop || !result) {
+        const detail = this.child.stderrTail().trim().slice(-500);
         throw new Error(
-          `Incomplete Claude Code response: assistant, message_stop and one result required${this.stderr ? ` (${this.stderr.trim().slice(-500)})` : ""}`,
+          `Incomplete Claude Code response: assistant, message_stop and one result required${detail ? ` (${detail})` : ""}`,
         );
       }
 
@@ -1316,40 +1288,33 @@ class ClaudeProcess {
   }
 
   close(force = false): Promise<void> {
-    if (force) this.closeNow();
-    return this.closing ??= (async () => {
-      let timer: NodeJS.Timeout | undefined;
-      if (!this.closed) {
-        this.markClosed();
-        // EOF lets Claude Code clean up its session socket. Never wait for an
-        // unresponsive worker indefinitely, and do not drain an aborted turn.
-        this.child.stdin?.end();
-        timer = setTimeout(() => killProcessTree(this.child), CLAUDE_SHUTDOWN_GRACE_MS);
-      }
+    if (this.closing) {
+      // A cancellation can arrive while a graceful EOF shutdown is underway.
+      if (force) void this.child.stop({ graceful: false }).catch(() => {});
+      return this.closing;
+    }
+    this.closed = true;
+    this.clearExpiryTimer();
+    this.relay.abort();
+    return this.closing = (async () => {
       try {
-        await Promise.allSettled([this.readTask, this.exitOutcome, this.relay.close()]);
+        await Promise.allSettled([
+          this.readTask,
+          this.child.stop({ graceful: !force, graceMs: CLAUDE_SHUTDOWN_GRACE_MS }),
+          this.relay.close(),
+        ]);
       } finally {
-        clearTimeout(timer);
         await rm(this.root, { recursive: true, force: true });
       }
     })();
   }
 
-  private markClosed(): void {
-    this.closed = true;
-    this.clearExpiryTimer();
-    this.relay.abort();
-  }
-
-  private closeNow(): void {
-    if (!this.closed) this.markClosed();
-    killProcessTree(this.child);
-  }
-
   private async exitError(fallback: string): Promise<Error> {
-    const outcome = await this.exitOutcome;
+    // Stdout can end before the process exits. Bound the wait and capture stderr.
+    const outcome = await this.child.stop({ graceMs: CLAUDE_SHUTDOWN_GRACE_MS });
     if (outcome.error) return outcome.error;
-    const detail = this.stderr.trim().slice(-500);
+    if (outcome.signal) return new Error(`Claude Code exited from signal ${outcome.signal}`);
+    const detail = this.child.stderrTail().trim().slice(-500);
     return new Error(`${fallback} (exit ${outcome.code ?? "unknown"}${detail ? `: ${detail}` : ""})`);
   }
 }

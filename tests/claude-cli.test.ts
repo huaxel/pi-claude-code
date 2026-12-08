@@ -390,6 +390,10 @@ const systemIndex = process.argv.indexOf("--system-prompt-file");
 if (systemIndex >= 0 && readFileSync(process.argv[systemIndex + 1], "utf8") !== process.env.EXPECTED_SYSTEM_PROMPT) {
   throw new Error("wrong system prompt");
 }
+if (process.env.BLOCKED_INPUT_READY) {
+  appendFileSync(process.env.BLOCKED_INPUT_READY, "ready");
+  await new Promise(() => setInterval(() => {}, 1000));
+}
 const input = readline.createInterface({input: process.stdin, crlfDelay: Infinity});
 let queryCount = 0;
 // Real Claude Code echoes a frame's uuid on that frame's result.
@@ -671,6 +675,50 @@ if (process.env.EXIT_LOG) appendFileSync(process.env.EXIT_LOG, "eof");
     const bare = await warmTurns("bare-session", { STALE_RESULT: "bare" });
     assert.equal(bare.message.id, "m_fake");
     assert.equal((await readFile(processLog, "utf8")).trim().split("\n").length, 9);
+
+    // A replay frame larger than the pipe buffer can block before the worker
+    // reads stdin. Cancellation must release the writer and allow a fresh turn.
+    const ready = join(root, "blocked-input-ready");
+    const controller = new AbortController();
+    const reason = new Error("cancel during blocked replay write");
+    const pending = runClaudeRequest({
+      ...common,
+      env: { ...common.env, BLOCKED_INPUT_READY: ready },
+      signal: controller.signal,
+      sessionId: "blocked-session",
+      frames: [userFrame("x".repeat(2 * 1024 * 1024))],
+    });
+    const rejected = assert.rejects(pending, (error) => error === reason);
+    // Attach before awaiting the worker's readiness marker; an unexpected early
+    // rejection must not become an unhandled rejection while polling.
+    void rejected.catch(() => {});
+    try {
+      const deadline = performance.now() + 3000;
+      while (!(await readFile(ready, "utf8").catch(() => undefined))) {
+        assert.ok(performance.now() < deadline, "worker never reached the blocked stdin fixture");
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    } finally {
+      controller.abort(reason);
+      await rejected;
+    }
+    const restarted = await runClaudeRequest({ ...common, sessionId: "blocked-session", frames: [userFrame("next")] });
+    assert.equal(restarted.message.id, "m_fake");
+
+    // Pi's uncached summary has no session ID. It must not enter the warm
+    // transcript or displace its worker while the session is idle.
+    const summary = await runClaudeRequest({ ...common, frames: [userFrame("isolated summary")] });
+    assert.equal(summary.message.id, "m_fake");
+    const resumed = await runClaudeRequest({
+      ...common,
+      sessionId: "blocked-session",
+      frames: [
+        { ...userFrame("next"), shouldQuery: false },
+        { type: "assistant", message: { role: "assistant", content: restarted.message.content } },
+        userFrame("resume"),
+      ],
+    });
+    assert.equal(resumed.message.id, "m_fake_2");
 
     // A native error assistant reports its text, not an incomplete response.
     await assert.rejects(

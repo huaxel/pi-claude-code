@@ -113,6 +113,12 @@ const STRIPPED_REQUEST_HEADERS = new Set([
 
 const STRIPPED_RESPONSE_HEADERS = new Set(["connection", "transfer-encoding", "server", "date"]);
 
+// Workers are short-lived around tool calls. Keep the upstream connection
+// pool separate from their local relays, with a small, short-lived idle pool.
+const agentOptions = { keepAlive: true, maxFreeSockets: 2, timeout: 5_000 };
+const httpAgent = new http.Agent(agentOptions);
+const httpsAgent = new https.Agent(agentOptions);
+
 /**
  * Describe a relay failure without losing what Node puts outside `message`:
  * connection errors carry their reason in `code`, and a connection attempt to
@@ -134,6 +140,7 @@ export class TurnRelay {
   used = false;
   denied = 0;
   status?: number;
+  planResetAt?: number;
   requestId?: string;
   failure?: string;
   /** The upstream request failed before Anthropic sent a response status. */
@@ -192,6 +199,7 @@ export class TurnRelay {
     this.used = false;
     this.denied = 0;
     this.status = undefined;
+    this.planResetAt = undefined;
     this.requestId = undefined;
     this.failure = undefined;
     this.upstreamFailed = false;
@@ -278,6 +286,14 @@ export class TurnRelay {
     this.sockets.add(response);
 
     let upstreamRequest: http.ClientRequest | undefined;
+    let upstreamResponse: http.IncomingMessage | undefined;
+    const upstreamTransport: Destroyable = {
+      destroy(error) {
+        // Node returns the socket to the agent when the response ends. A
+        // different turn may already own it while this relay is still draining.
+        if (!upstreamResponse?.readableEnded || !upstreamResponse.complete) upstreamRequest?.destroy(error);
+      },
+    };
     try {
       let body = await this.readBody(request);
       this.originalRequestBody = Buffer.from(body);
@@ -304,8 +320,10 @@ export class TurnRelay {
       }
 
       const pathPrefix = this.upstream.pathname.replace(/\/$/u, "");
-      const transport = this.upstream.protocol === "https:" ? https : http;
+      const secure = this.upstream.protocol === "https:";
+      const transport = secure ? https : http;
       upstreamRequest = transport.request({
+        agent: secure ? httpsAgent : httpAgent,
         protocol: this.upstream.protocol,
         hostname: this.upstream.hostname,
         port: this.upstream.port || undefined,
@@ -314,15 +332,21 @@ export class TurnRelay {
         headers,
         timeout: this.timeoutMs,
       });
-      this.sockets.add(upstreamRequest);
+      this.sockets.add(upstreamTransport);
 
-      const upstreamResponse = await new Promise<http.IncomingMessage>((resolve, reject) => {
-        upstreamRequest!.once("response", resolve);
+      upstreamResponse = await new Promise<http.IncomingMessage>((resolve, reject) => {
+        upstreamRequest!.once("response", (incoming) => {
+          upstreamResponse = incoming;
+          resolve(incoming);
+        });
         upstreamRequest!.once("error", reject);
         upstreamRequest!.end(body);
       });
-      this.sockets.add(upstreamResponse);
       this.status = upstreamResponse.statusCode;
+      if (this.status === 429 && upstreamResponse.headers["anthropic-ratelimit-unified-status"] === "rejected") {
+        const reset = upstreamResponse.headers["anthropic-ratelimit-unified-reset"];
+        if (typeof reset === "string" && /^\d+$/u.test(reset)) this.planResetAt = Number(reset);
+      }
       this.requestId =
         String(upstreamResponse.headers["request-id"] ?? upstreamResponse.headers["x-request-id"] ?? "") || undefined;
 
@@ -349,10 +373,10 @@ export class TurnRelay {
       if (!response.headersSent) response.writeHead(this.cancelled ? 499 : 502).end();
       else response.destroy();
     } finally {
-      if (upstreamRequest) this.sockets.delete(upstreamRequest);
+      this.sockets.delete(upstreamTransport);
       this.sockets.delete(request);
       this.sockets.delete(response);
-      upstreamRequest?.destroy();
+      upstreamTransport.destroy();
     }
   }
 

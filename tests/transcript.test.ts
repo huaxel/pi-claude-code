@@ -94,7 +94,9 @@ test("replays native signed blocks only while the visible projection is unchange
     stop_reason: "end_turn",
   };
   const nativeSystems = [{ role: "system", content: [{ type: "text", text: "environment" }] }];
-  assistant.diagnostics = [makeReplayDiagnostic(native, assistant, nativeSystems) as never];
+  const fullDiagnostic = makeReplayDiagnostic(native, assistant, nativeSystems);
+  assert.equal(fullDiagnostic.details.carrier.version, 1, "unrecognized native block metadata needs the full carrier");
+  assistant.diagnostics = [fullDiagnostic as never];
 
   assert.deepEqual(getInitialSystemMessages([assistant]), nativeSystems);
   const original = prepareFrames([
@@ -416,4 +418,69 @@ test("system updates do not erase an interruption, and a successful retry supers
   assert.deepEqual(prepare([...interrupted, next]).map(f => f.type), ["user", "assistant", "user"]);
   const retried: AssistantMessage = { ...aborted, timestamp: 4, stopReason: "stop", content: [{ type: "text", text: "done" }] };
   assert.deepEqual(prepare([...interrupted, retried, next]), prepare([prompt, update, retried, next]));
+});
+
+test("round-trips persisted compact and full replay carriers without changing native block bytes", () => {
+  const alias = "mcp__" + "long-tool-".repeat(7);
+  const visible = ["", "hello", " Unicode 🐙\n", " ", "x".repeat(8192)];
+  const signed = ["none", "thinking", "empty thinking", "redacted"] as const;
+  const toolModes = ["none", "plain", "direct", "unknown-field"] as const;
+  let compact = 0;
+  let full = 0;
+  for (const text of visible) for (const thinking of signed) for (const mode of toolModes) {
+    const output: AssistantMessage = {
+      role: "assistant", provider: "claude-code", api: "claude-code-stream-json", model: "default",
+      usage, stopReason: "stop", timestamp: 1, content: [],
+    };
+    const native: Parameters<typeof makeReplayDiagnostic>[0] = {
+      role: "assistant", model: "claude-opus-5-5", content: [],
+    };
+    if (thinking === "redacted") {
+      output.content.push({ type: "thinking", thinking: "[Reasoning redacted]", redacted: true, thinkingSignature: "opaque" });
+      native.content.push({ type: "redacted_thinking", data: "opaque" });
+    } else if (thinking !== "none") {
+      const thought = thinking === "thinking" ? "private" : "";
+      output.content.push({ type: "thinking", thinking: thought, thinkingSignature: "signed" });
+      native.content.push({ type: "thinking", thinking: thought, signature: "signed" });
+    }
+    if (text) {
+      output.content.push({ type: "text", text });
+      native.content.push({ type: "text", text });
+    }
+    if (mode !== "none") {
+      // Obtain the public inventory's name to simulate an echoed MCP call.
+      const name = prepareTools([tool(alias)]).nativeTools[0]!.name as string;
+      const input = { nested: ["雪", null, { flag: true }] };
+      output.content.push({ type: "toolCall", id: "t1", name: alias, arguments: input });
+      native.content.push({ type: "tool_use", id: "t1", name, input,
+        ...(mode === "direct" ? { caller: { type: "direct" } } : {}),
+        ...(mode === "unknown-field" ? { new_field: true } : {}),
+      });
+    }
+    const snapshot = [{ role: "system", content: "snapshot" }];
+    const diagnostic = makeReplayDiagnostic(native, output, snapshot);
+    if (diagnostic.details.carrier.version === 2) compact++;
+    else full++;
+    const expectFull = mode === "unknown-field" || (!!text && !text.trim());
+    assert.equal(diagnostic.details.carrier.version, expectFull ? 1 : 2);
+    const persisted: AssistantMessage = JSON.parse(JSON.stringify({ ...output, diagnostics: [diagnostic] }));
+    assert.deepEqual(getInitialSystemMessages([persisted]), snapshot);
+    const messages: Message[] = [{ role: "user", timestamp: 0, content: "start" }, persisted,
+      { role: "user", timestamp: 2, content: "continue" }];
+    const replay = prepareFrames(messages).find((frame) => frame.type === "assistant");
+    if (native.content.length) assert.equal(replay?.message.model, native.model);
+    assert.equal(JSON.stringify(replay?.message.content ?? []), JSON.stringify(native.content));
+    if (!expectFull && thinking !== "none") {
+      persisted.content.push({ type: "text", text: "edited" });
+      const edited = prepareFrames(messages).find((frame) => frame.type === "assistant");
+      assert.ok(edited);
+      assert.doesNotMatch(JSON.stringify(edited.message.content), /"(?:redacted_)?thinking"/u);
+      if (mode === "direct") {
+        const call = (edited.message.content as typeof native.content).find((block) => block.type === "tool_use");
+        assert.ok(call);
+        assert.equal(call.caller, undefined, "edited turns use the ordinary canonical replay path");
+      }
+    }
+  }
+  assert.ok(compact > full);
 });

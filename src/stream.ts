@@ -1,7 +1,11 @@
+import { stat } from "node:fs/promises";
+import { isAbsolute } from "node:path";
 import {
+  appendAssistantMessageDiagnostic,
   calculateCost,
   collapseSystemMessages,
   createAssistantMessageEventStream,
+  getCurrentSystemMessage,
   getCurrentSystemPrompt,
   getCurrentTools,
   getInitialSystemMessage,
@@ -329,6 +333,35 @@ export function normalizeError(error: unknown): string {
   return message;
 }
 
+const CWD_SECTION = /^<cwd>\n([^\n]+)\n<\/cwd>$/u;
+
+interface SessionCwd {
+  cwd: string;
+  /** Set when the session named a cwd that could not be used. */
+  rejected?: { cwd?: string; reason: "malformed-section" | "not-absolute" | "not-a-directory" | "unavailable" };
+}
+
+/**
+ * Pi passes no cwd to providers, but its structured system prompt carries the
+ * session cwd as the `cwd` section. Read that section by name, not by searching
+ * the rendered prompt, so project instructions or extension sections that
+ * contain `<cwd>` text cannot redirect Claude Code.
+ */
+async function resolveSessionCwd(messages: TranscriptContext["messages"]): Promise<SessionCwd> {
+  const section = getCurrentSystemMessage(messages)?.sections?.cwd;
+  if (section === undefined || section === null) return { cwd: process.cwd() };
+  const requested = CWD_SECTION.exec(section)?.[1];
+  if (requested === undefined) return { cwd: process.cwd(), rejected: { reason: "malformed-section" } };
+  if (!isAbsolute(requested)) {
+    return { cwd: process.cwd(), rejected: { cwd: requested, reason: "not-absolute" } };
+  }
+  const entry = await stat(requested).catch(() => undefined);
+  if (!entry?.isDirectory()) {
+    return { cwd: process.cwd(), rejected: { cwd: requested, reason: entry ? "not-a-directory" : "unavailable" } };
+  }
+  return { cwd: requested };
+}
+
 export function streamClaudeCode(
   model: Model<any>,
   sourceContext: TranscriptContext,
@@ -364,17 +397,29 @@ export function streamClaudeCode(
       const frames = prepareFrames(transcript.messages);
       const initialSystemMessages = getInitialSystemMessages(transcript.messages);
       const preparedTools = prepareTools(tools);
+      // Match the budget Pi uses for length recovery, unless the caller overrides it.
+      const maxTokens = options?.maxTokens ?? (model.maxTokens > 0 ? model.maxTokens : undefined);
       const extraBody = buildExtraBody(
         model.id,
         nativeTranscript?.requestTools ?? preparedTools.nativeTools,
-        options,
+        { ...options, maxTokens },
       );
       const translator = new EventTranslator(model, output, stream, preparedTools.piNames);
 
       stream.push({ type: "start", partial: output });
+      options?.signal?.throwIfAborted();
+      const sessionCwd = await resolveSessionCwd(sourceContext.messages);
+      if (sessionCwd.rejected) {
+        appendAssistantMessageDiagnostic(output, {
+          type: "claude-code.cwd-fallback",
+          timestamp: Date.now(),
+          details: { ...sessionCwd.rejected, fallback: sessionCwd.cwd },
+        });
+      }
+
       const response = await runClaudeRequest({
         model: nativeModel(model.id),
-        cwd: process.cwd(),
+        cwd: sessionCwd.cwd,
         frames,
         systemPrompt,
         manifest: preparedTools.manifest,

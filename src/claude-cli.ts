@@ -727,24 +727,66 @@ function isImageScaleNote(block: unknown): block is ContentBlock & { text: strin
   );
 }
 
+function isMediaRemovedNote(block: unknown): block is ContentBlock & { text: string } {
+  return isBlock(block) && block.type === "text" && typeof block.text === "string" &&
+    block.text.startsWith("[media removed: request limit.");
+}
+
+function isImageBlock(block: unknown): block is ContentBlock {
+  return isBlock(block) && block.type === "image";
+}
+
+function imageBytes(block: ContentBlock): string | undefined {
+  const source = block.source;
+  return isBlock(source) && typeof source.data === "string" ? source.data : undefined;
+}
+
 /**
  * Rebuild native user content from Pi's canonical blocks. Claude Code adds
  * reminders (auto-memory, account context, attachments) to user messages and
  * appends them to tool-result text; none of that is Pi history. Canonical
  * blocks are matched in order to Claude Code's blocks by type, and anything
  * Claude Code added is dropped. Images are the exception: Claude Code may
- * downscale them and add a coordinate note, so its copies are kept.
+ * downscale them and add a coordinate note, so its copies are kept. It can
+ * also prune the oldest images to fit its media limit; do not put those back.
  */
 function alignCanonicalContent(canonical: unknown[], wire: unknown[], where: string): unknown[] {
   const output: unknown[] = [];
   let cursor = 0;
+  const canonicalImages = canonical.filter(isImageBlock);
+  const wireImages = wire.filter(isImageBlock);
+  const missingImages = canonicalImages.length - wireImages.length;
+  if (missingImages > 0) {
+    // Claude Code prunes the oldest first. When bytes survived unchanged, use
+    // them to reject a contradictory order rather than moving the image earlier/later.
+    const retained = new Set(canonicalImages.slice(missingImages).map(imageBytes));
+    const pruned = new Set(canonicalImages.slice(0, missingImages).map(imageBytes));
+    if (wireImages.some((block) => {
+      const bytes = imageBytes(block);
+      return bytes !== undefined && pruned.has(bytes) && !retained.has(bytes);
+    })) throw new Error(`Claude Code request lost images outside the oldest-first order in ${where}`);
+  }
+  let remainingPruned = missingImages;
   for (const [position, block] of canonical.entries()) {
     if (!isBlock(block)) throw new Error(`Claude Code request has an invalid canonical block in ${where}`);
+    if (block.type === "image" && remainingPruned > 0) {
+      remainingPruned--;
+      const note = wire[cursor];
+      const next = canonical[position + 1];
+      // Do not search ahead for a note: it may belong to a later block, on
+      // the other side of a Pi text block or another tool result.
+      if (isMediaRemovedNote(note) && !(isBlock(next) && next.type === "text" && next.text === note.text)) {
+        output.push(withoutCacheControl(note));
+        cursor++;
+      }
+      continue;
+    }
     const index = wire.findIndex(
       (candidate, position) =>
         position >= cursor &&
         isBlock(candidate) &&
         candidate.type === block.type &&
+        (missingImages <= 0 || !isMediaRemovedNote(candidate) || candidate.text === block.text) &&
         (block.type !== "tool_result" || candidate.tool_use_id === block.tool_use_id),
     );
     if (index < 0) throw new Error(`Claude Code request lost a ${String(block.type)} block in ${where}`);
@@ -765,7 +807,11 @@ function alignCanonicalContent(canonical: unknown[], wire: unknown[], where: str
       output.push(structuredClone(block));
     }
   }
-  return output;
+  // An image-only user message can lose every block. Keep its replay
+  // boundary without sending an empty content array or restoring the media.
+  return !output.length && missingImages > 0
+    ? [{ type: "text", text: "[Image removed to fit the request's media limit.]" }]
+    : output;
 }
 
 /** Replace every native user message's content with Pi's canonical content for it. */
@@ -1220,6 +1266,14 @@ class ClaudeProcess {
           if (this.relay.denied) detail += `, native retries denied ${this.relay.denied}`;
           const upstreamError = this.relay.errorText();
           if (upstreamError) detail += `, upstream said: ${upstreamError.slice(0, 500)}`;
+          if (this.relay.status === 429) {
+            const resetsAt = this.relay.planResetAt ?? (rateLimit?.status === "rejected" ? rateLimit.resetsAt : undefined);
+            if (typeof resetsAt === "number" && Number.isSafeInteger(resetsAt)) {
+              const waitSeconds = Math.ceil(resetsAt - Date.now() / 1000);
+              // Reject implausible timestamps, e.g. epoch milliseconds instead of seconds.
+              if (waitSeconds > 0 && waitSeconds <= 365 * 24 * 60 * 60) detail += `, retry after ${waitSeconds}s`;
+            }
+          }
           // Claude Code's native retries are off, so Pi's retry classifier is the
           // only retry left. Word transient failures so it recognizes them.
           if (this.relay.status === 200 && !this.relay.capture.complete && !upstreamError) {

@@ -39,12 +39,22 @@ export interface NativeTranscriptPlan {
   systemInjections: NativeSystemInjection[];
 }
 
-interface ReplayCarrier {
+interface LegacyReplayCarrier {
   version: 1;
   message: NativeMessage;
   projection: AssistantProjection;
   initialSystemMessages?: unknown[];
 }
+
+interface CompactReplayCarrier {
+  version: 2;
+  contentHash: string;
+  directCaller?: true;
+  model?: string;
+  initialSystemMessages?: unknown[];
+}
+
+type ReplayCarrier = LegacyReplayCarrier | CompactReplayCarrier;
 
 interface AssistantProjection {
   text: string;
@@ -154,7 +164,9 @@ function assistantProjection(message: AssistantMessage): AssistantProjection {
 function isReplayCarrier(value: unknown): value is ReplayCarrier {
   if (!value || typeof value !== "object") return false;
   const carrier = value as Partial<ReplayCarrier>;
-  return carrier.version === 1 && !!carrier.message && !!carrier.projection;
+  if (carrier.version === 1) return Array.isArray(carrier.message?.content) && !!carrier.projection;
+  return carrier.version === 2 && typeof carrier.contentHash === "string" &&
+    /^[a-f0-9]{64}$/u.test(carrier.contentHash) && (carrier.directCaller === undefined || carrier.directCaller === true);
 }
 
 function replayCarrier(message: AssistantMessage): ReplayCarrier | undefined {
@@ -232,17 +244,29 @@ function canonicalAssistantContent(message: AssistantMessage): NativeContentBloc
   return blocks;
 }
 
+function withDirectCaller(content: NativeContentBlock[]): NativeContentBlock[] {
+  return content.map((block) => block.type === "tool_use" ? { ...block, caller: { type: "direct" } } : block);
+}
+
+function replayContentHash(serialized: string): string {
+  return createHash("sha256").update(serialized).digest("hex");
+}
+
 function assistantContent(message: AssistantMessage): NativeContentBlock[] {
   // Older Claude Code versions emit a placeholder that they themselves drop
   // on replay. Drop it before grouping the user messages on either side.
   if (message.provider === "claude-code" && message.content.length === 1 &&
       message.content[0]?.type === "text" && message.content[0].text.trim() === "(no content)") return [];
   const carrier = replayCarrier(message);
-  if (carrier && projectionsEqual(assistantProjection(message), carrier.projection)) {
+  if (carrier?.version === 2) {
+    const canonical = canonicalAssistantContent(message);
+    const content = carrier.directCaller ? withDirectCaller(canonical) : canonical;
+    if (replayContentHash(JSON.stringify(content)) === carrier.contentHash) return content;
+  } else if (carrier && projectionsEqual(assistantProjection(message), carrier.projection)) {
     return clone(carrier.message.content);
   }
 
-  // A changed projection must not restore stale signed thinking. For messages
+  // A changed history must not restore stale signed thinking. For messages
   // produced by this provider without a carrier (for example an old session),
   // canonical signed blocks are still the best available replay.
   if (carrier) {
@@ -291,7 +315,8 @@ export function prepareFrames(messages: Message[]): NativeFrame[] {
       }
       previous.message.content.push(...blocks);
     } else {
-      const capturedModel = message.role === "assistant" ? replayCarrier(message)?.message.model : undefined;
+      const carrier = message.role === "assistant" ? replayCarrier(message) : undefined;
+      const capturedModel = carrier?.version === 1 ? carrier.message.model : carrier?.model;
       const model = message.role === "assistant" && message.provider === "claude-code"
         ? (typeof capturedModel === "string" && capturedModel ? capturedModel : nativeModel(message.model))
         : undefined;
@@ -476,16 +501,21 @@ export function makeReplayDiagnostic(
   output: AssistantMessage,
   initialSystemMessages?: unknown[],
 ) {
-  return {
-    type: NATIVE_REPLAY_DIAGNOSTIC,
-    timestamp: Date.now(),
-    details: {
-      carrier: {
-        version: 1,
-        message: clone(message),
-        projection: assistantProjection(output),
-        ...(initialSystemMessages ? { initialSystemMessages: clone(initialSystemMessages) } : {}),
-      },
-    },
-  };
+  const canonical = canonicalAssistantContent(output);
+  const serialized = JSON.stringify(message.content);
+  const plain = JSON.stringify(canonical) === serialized;
+  const directCaller = !plain && JSON.stringify(withDirectCaller(canonical)) === serialized;
+  const snapshot = initialSystemMessages ? { initialSystemMessages: clone(initialSystemMessages) } : {};
+  // Use only exact wire representations. Unknown fields, byte/order changes,
+  // and mixed caller variants retain the full native data in the v1 carrier.
+  const carrier: ReplayCarrier = plain || directCaller
+    ? {
+        version: 2,
+        contentHash: replayContentHash(serialized),
+        ...(directCaller ? { directCaller: true } : {}),
+        ...(typeof message.model === "string" ? { model: message.model } : {}),
+        ...snapshot,
+      }
+    : { version: 1, message: clone(message), projection: assistantProjection(output), ...snapshot };
+  return { type: NATIVE_REPLAY_DIAGNOSTIC, timestamp: Date.now(), details: { carrier } };
 }

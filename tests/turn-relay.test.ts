@@ -133,3 +133,71 @@ test("describes relay failures with their error code and nested errors", () => {
   assert.equal(describeFailure(Object.assign(new Error(""), { code: "ECONNRESET" })), "Error (ECONNRESET)");
   assert.equal(describeFailure("nope"), "UnknownError");
 });
+
+test("reuses one upstream connection across workers without closing a newer turn", { timeout: 8_000 }, async () => {
+  const connections = new Set<http.IncomingMessage["socket"]>();
+  let signalSecond!: () => void;
+  const secondStarted = new Promise<void>((resolve) => { signalSecond = resolve; });
+  let releaseSecond!: () => void;
+  const secondReleased = new Promise<void>((resolve) => { releaseSecond = resolve; });
+  const upstream = http.createServer(async (request, response) => {
+    connections.add(request.socket);
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    if (body === "second") {
+      signalSecond();
+      await secondReleased;
+    }
+    response.writeHead(400).end(body);
+  });
+  const port = await listen(upstream);
+  const first = new TurnRelay(`http://127.0.0.1:${port}`);
+  const second = new TurnRelay(`http://127.0.0.1:${port}`);
+  const post = (base: string, body: string) => fetch(`${base}/v1/messages`, { method: "POST", body }).then((res) => res.text());
+  try {
+    assert.equal(await post(await first.start(), "first"), "first");
+    await first.settled();
+    const pending = post(await second.start(), "second");
+    // Observe rejections even if an assertion fails while the turn is held.
+    void pending.catch(() => {});
+    await secondStarted;
+    assert.equal(connections.size, 1);
+    await first.close();
+    releaseSecond();
+    assert.equal(await pending, "second");
+  } finally {
+    releaseSecond();
+    await Promise.all([first.close(), second.close()]);
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+  }
+});
+
+test("evicts an in-flight connection on abort instead of returning it to the pool", { timeout: 8_000 }, async () => {
+  const connections = new Set<http.IncomingMessage["socket"]>();
+  let signalStarted!: () => void;
+  const started = new Promise<void>((resolve) => { signalStarted = resolve; });
+  const upstream = http.createServer(async (request, response) => {
+    connections.add(request.socket);
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    if (body === "abort") signalStarted();
+    else response.writeHead(400).end(body);
+  });
+  const port = await listen(upstream);
+  const first = new TurnRelay(`http://127.0.0.1:${port}`);
+  const second = new TurnRelay(`http://127.0.0.1:${port}`);
+  const post = (base: string, body: string) => fetch(`${base}/v1/messages`, { method: "POST", body }).then((res) => res.text());
+  try {
+    const pending = post(await first.start(), "abort");
+    const aborted = assert.rejects(pending);
+    await started;
+    await first.close();
+    await aborted;
+    assert.ok([...connections][0]?.destroyed);
+    assert.equal(await post(await second.start(), "next"), "next");
+    assert.equal(connections.size, 2);
+  } finally {
+    await Promise.all([first.close(), second.close()]);
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+  }
+});

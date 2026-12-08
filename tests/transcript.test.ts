@@ -384,3 +384,36 @@ test("uses text for failed tool results with images but keeps successful image r
   assert.deepEqual((frames(false)[0]!.message.content[0] as { content: { type: string }[] }).content.map(({ type }) => type),
     ["text", "image", "text"]);
 });
+
+test("separates a cancelled prompt from its follow-up without replaying partial output", () => {
+  const model = { id: "claude-haiku-4-5-20251001", api: "claude-code-stream-json", provider: "claude-code" } as Model<any>;
+  const history: Message[] = [
+    { role: "user", timestamp: 1, content: "count" },
+    { role: "assistant", timestamp: 2, provider: model.provider, api: model.api, model: model.id, usage,
+      stopReason: "aborted", content: [{ type: "text", text: "1 2 3" }, { type: "toolCall", name: "read", id: "partial", arguments: {} }] },
+    { role: "user", timestamp: 3, content: "recall the marker" },
+  ];
+  const original = structuredClone(history);
+  const frames = prepareFrames(prepareMessages(history, model));
+  assert.deepEqual(frames.map(f => [f.type, f.shouldQuery, f.message.content]), [
+    ["user", false, [{ type: "text", text: "count" }]],
+    ["assistant", undefined, [{ type: "text", text: "[Response interrupted by user.]" }]],
+    ["user", undefined, [{ type: "text", text: "recall the marker" }]],
+  ]);
+  assert.deepEqual(history, original);
+});
+
+test("system updates do not erase an interruption, and a successful retry supersedes it", () => {
+  const model = { id: "claude-haiku-4-5-20251001", api: "claude-code-stream-json", provider: "claude-code" } as Model<any>;
+  const prompt: Message = { role: "user", timestamp: 1, content: "count" };
+  const update: Message = { role: "system", timestamp: 2, content: "Updated instructions" };
+  const aborted: AssistantMessage = { role: "assistant", timestamp: 3, provider: model.provider,
+    api: model.api, model: model.id, usage, stopReason: "aborted", content: [] };
+  const next: Message = { role: "user", timestamp: 5, content: "new task" };
+  const interrupted = [prompt, update, aborted];
+  const prepare = (messages: Message[]) => prepareFrames(prepareMessages(messages, model));
+  assert.deepEqual(prepare(interrupted).map(f => f.type), ["user"], "a retry needs the original prompt, not a trailing marker");
+  assert.deepEqual(prepare([...interrupted, next]).map(f => f.type), ["user", "assistant", "user"]);
+  const retried: AssistantMessage = { ...aborted, timestamp: 4, stopReason: "stop", content: [{ type: "text", text: "done" }] };
+  assert.deepEqual(prepare([...interrupted, retried, next]), prepare([prompt, update, retried, next]));
+});

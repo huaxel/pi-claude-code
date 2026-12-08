@@ -47,6 +47,16 @@ function rewrite(
 
 const withoutMarkers = (value: unknown): unknown => JSON.parse(JSON.stringify(value, (key, child) => (key === "cache_control" ? undefined : child)));
 
+test("does not introduce a captured system role into a plain Haiku follow-up", () => {
+  const wire = [
+    { role: "user", content: [text("remember jade")] },
+    { role: "assistant", content: [text("ready")] },
+    { role: "user", content: [text("recall the marker")] },
+  ];
+  const captured = [{ role: "system", content: [text("environment reminder")] }];
+  assert.deepEqual(rewrite(wire, framesFor(wire), captured), wire);
+});
+
 test("stabilizes Claude Code's native replay reminders and cache breakpoint", () => {
   const initialSystemMessages = [
     {

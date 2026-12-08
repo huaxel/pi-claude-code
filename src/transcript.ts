@@ -72,6 +72,7 @@ export function prepareMessages(messages: Message[], model: Model<any>): Message
   // Never replay a partial assistant stream. Every complete call must be
   // answered exactly once before the next user or assistant turn.
   const history: Message[] = [];
+  let interruption: { index: number; marker: AssistantMessage } | undefined;
   const pending = new Map<string, { id: string; tool: string; timestamp: number }>();
   const flush = () => {
     for (const { id, tool, timestamp } of pending.values()) {
@@ -84,7 +85,19 @@ export function prepareMessages(messages: Message[], model: Model<any>): Message
   };
   for (const message of messages) {
     if (message.role === "assistant") {
-      if (message.stopReason === "error" || message.stopReason === "aborted" || message.stopReason === "pending") continue;
+      if (message.stopReason === "aborted") {
+        if (history.findLast((entry) => entry.role !== "system")?.role === "user") {
+          // Preserve the turn boundary, not the partial text, tool calls or replay carrier.
+          interruption = { index: history.length, marker: {
+            role: "assistant", provider: model.provider, api: model.api, model: model.id,
+            timestamp: message.timestamp, usage: message.usage, stopReason: "stop",
+            content: [{ type: "text", text: "[Response interrupted by user.]" }],
+          } };
+        }
+        continue;
+      }
+      if (message.stopReason === "error" || message.stopReason === "pending") continue;
+      interruption = undefined;
       flush();
       const sameModel = message.provider === model.provider && message.api === model.api && message.model === model.id;
       const content = message.content.flatMap((block): AssistantMessage["content"] => {
@@ -110,7 +123,11 @@ export function prepareMessages(messages: Message[], model: Model<any>): Message
       pending.delete(message.toolCallId);
       history.push(call.id === message.toolCallId ? message : { ...message, toolCallId: call.id });
     } else {
-      if (message.role === "user") flush();
+      if (message.role === "user") {
+        if (interruption) history.splice(interruption.index, 0, interruption.marker);
+        interruption = undefined;
+        flush();
+      }
       history.push(message);
     }
   }

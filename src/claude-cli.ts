@@ -890,7 +890,11 @@ export function rewriteInitialRequest(
   }
   restoreCanonicalUserContent(messages, frames);
 
-  if (initialSystemMessages?.length) {
+  // A first-turn capture is not a capability signal: Haiku 4.5 can emit a
+  // system reminder initially but reject that role on a plain follow-up.
+  const restoreSystems = Boolean(initialSystemMessages?.length) &&
+    (nativeSystemInjections !== undefined || messages.some((message) => message.role === "system"));
+  if (restoreSystems && initialSystemMessages) {
     let systemEnd = 1;
     while (messages[systemEnd]?.role === "system") systemEnd += 1;
     const restored = structuredClone(initialSystemMessages) as NativeRequestMessage[];
@@ -913,7 +917,7 @@ export function rewriteInitialRequest(
     payload.messages = messages;
     normalizeLeadingSystemCache(payload.system);
   }
-  if (initialSystemMessages?.length || nativeSystemInjections) setReplayCacheBreakpoints(messages);
+  if (restoreSystems || nativeSystemInjections) setReplayCacheBreakpoints(messages);
   // A new date belongs after the cache prefix: it moves with the newest turn.
   if (date) messages.push({ role: "system", content: date });
   capCacheBreakpoints(payload.tools, payload.system, messages);

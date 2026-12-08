@@ -490,7 +490,7 @@ function childExit(child: ChildProcess): Promise<number> {
 }
 
 export function killProcessTree(child: ChildProcess): void {
-  if (child.exitCode !== null || child.pid === undefined) return;
+  if (child.exitCode !== null || child.signalCode !== null || child.pid === undefined) return;
   if (process.platform === "win32") {
     const killer = spawn("taskkill", ["/F", "/T", "/PID", String(child.pid)], {
       stdio: "ignore",
@@ -588,6 +588,7 @@ function processEnvironment(
     DISABLE_FEEDBACK_COMMAND: "1",
     CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL: "1",
     CLAUDE_CODE_DISABLE_FILE_MENTIONS: "1",
+    CLAUDE_CODE_DISABLE_ATTACHMENTS: "1",
     // Claude Code would add these as reminders to user messages and tool
     // results. The relay also strips anything else it adds there.
     CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
@@ -596,6 +597,7 @@ function processEnvironment(
     DISABLE_AUTO_COMPACT: "1",
     DISABLE_COMPACT: "1",
     CLAUDE_CODE_TOTAL_TOKENS_REMINDER: "off",
+    CLAUDE_CODE_SILENT_TURN_REMINDER: "off",
     DISABLE_ERROR_REPORTING: "1",
   });
   // These flags also disable the feature flags that unlock Claude Code's served
@@ -611,14 +613,12 @@ function processEnvironment(
 
 /** Writes a frame stamped with a fresh uuid, which Claude Code echoes back on that frame's result. */
 async function writeFrame(child: ChildProcess, frame: NativeFrame): Promise<string> {
-  if (!child.stdin?.writable) throw new Error("Claude Code stdin closed during history replay");
+  const stdin = child.stdin;
+  if (!stdin?.writable) throw new Error("Claude Code stdin closed during history replay");
   const uuid = randomUUID();
-  if (!child.stdin.write(`${JSON.stringify({ ...frame, uuid })}\n`)) {
-    await new Promise<void>((resolve, reject) => {
-      child.stdin!.once("drain", resolve);
-      child.stdin!.once("error", reject);
-    });
-  }
+  await new Promise<void>((resolve, reject) => {
+    stdin.write(`${JSON.stringify({ ...frame, uuid })}\n`, (error) => error ? reject(error) : resolve());
+  });
   return uuid;
 }
 
@@ -650,6 +650,7 @@ function withoutCacheControl(value: unknown): unknown {
 interface NativeRequestMessage {
   role?: string;
   content?: unknown;
+  output_config?: unknown;
 }
 
 function requestMessages(body: Buffer | undefined): NativeRequestMessage[] | undefined {
@@ -734,7 +735,7 @@ function isBlock(value: unknown): value is ContentBlock {
 }
 
 /** Claude Code's note after an image it downscaled, mapping coordinates to the original. */
-function isImageScaleNote(block: unknown): boolean {
+function isImageScaleNote(block: unknown): block is ContentBlock & { text: string } {
   return (
     isBlock(block) &&
     block.type === "text" &&
@@ -754,7 +755,7 @@ function isImageScaleNote(block: unknown): boolean {
 function alignCanonicalContent(canonical: unknown[], wire: unknown[], where: string): unknown[] {
   const output: unknown[] = [];
   let cursor = 0;
-  for (const block of canonical) {
+  for (const [position, block] of canonical.entries()) {
     if (!isBlock(block)) throw new Error(`Claude Code request has an invalid canonical block in ${where}`);
     const index = wire.findIndex(
       (candidate, position) =>
@@ -769,7 +770,12 @@ function alignCanonicalContent(canonical: unknown[], wire: unknown[], where: str
 
     if (block.type === "image") {
       output.push(withoutCacheControl(native));
-      if (isImageScaleNote(wire[cursor])) output.push(withoutCacheControl(wire[cursor++]));
+      const next = canonical[position + 1];
+      const note = wire[cursor];
+      // An identical note belongs to Pi's next block, not to the image.
+      if (isImageScaleNote(note) && !(isBlock(next) && next.type === "text" && next.text === note.text)) {
+        output.push(withoutCacheControl(wire[cursor++]));
+      }
     } else if (block.type === "tool_result" && Array.isArray(block.content) && Array.isArray(native.content)) {
       output.push({ ...structuredClone(block), content: alignCanonicalContent(block.content, native.content, where) });
     } else {
@@ -785,7 +791,8 @@ function restoreCanonicalUserContent(messages: NativeRequestMessage[], frames: N
   const native = messages.filter((message) => message.role === "user");
   if (native.length !== canonical.length) {
     throw new Error(
-      `Claude Code request has ${native.length} user messages where Pi's history has ${canonical.length}`,
+      `Claude Code request has ${native.length} user messages where Pi's history has ${canonical.length}. ` +
+        "Check `claude --version` and update Claude Code if it is out of date.",
     );
   }
   native.forEach((message, index) => {
@@ -803,6 +810,33 @@ function restoreCanonicalUserContent(messages: NativeRequestMessage[], frames: N
     }
     message.content = content;
   });
+}
+
+const DATE_REMINDER = /^Today's date is \d{4}-\d{2}-\d{2}\.$/u;
+
+/** Normalize native-only date blocks before adding Pi's own system history. */
+function takeDateReminder(messages: NativeRequestMessage[]): string | undefined {
+  let end = 1;
+  while (messages[end]?.role === "system") end++;
+  const leading = messages.slice(1, end).map((message) => contentText(message.content)).join("\n");
+  let newest: string | undefined;
+  for (let index = end; index < messages.length; index++) {
+    const message = messages[index]!;
+    if (message.role !== "system") continue;
+    const blocks = typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content;
+    if (!Array.isArray(blocks)) continue;
+    const remaining = blocks.filter((block) => {
+      if (!isBlock(block) || block.type !== "text" || typeof block.text !== "string") return true;
+      const date = block.text.trim();
+      if (!DATE_REMINDER.test(date)) return true;
+      newest = date;
+      return false;
+    });
+    if (remaining.length === blocks.length) continue;
+    if (remaining.length) message.content = remaining;
+    else messages.splice(index--, 1);
+  }
+  return newest && !leading.includes(newest) ? newest : undefined;
 }
 
 function injectNativeSystemMessages(
@@ -847,6 +881,14 @@ function normalizeLeadingSystemCache(system: unknown): void {
   }
 }
 
+/** Count only API cache markers, not fields with the same name inside tool schemas or arguments. */
+function capCacheBreakpoints(tools: unknown, system: unknown, messages: NativeRequestMessage[]): void {
+  const marked = [tools, system, ...messages.map((message) => message.content)]
+    .flatMap((blocks): ContentBlock[] => Array.isArray(blocks) ? blocks.filter(isBlock) : [])
+    .filter((block) => Object.hasOwn(block, "cache_control"));
+  for (const block of marked.slice(0, -4)) delete block.cache_control;
+}
+
 export function rewriteInitialRequest(
   body: Buffer,
   frames: NativeFrame[],
@@ -856,18 +898,21 @@ export function rewriteInitialRequest(
   const payload = JSON.parse(body.toString("utf8")) as {
     messages?: NativeRequestMessage[];
     system?: unknown;
+    tools?: unknown;
   };
   let messages = payload.messages;
   const first = messages?.[0];
-  if (first?.role !== "user" || !Array.isArray(first.content)) {
+  if (!Array.isArray(messages) || first?.role !== "user" || (!Array.isArray(first.content) && typeof first.content !== "string")) {
     throw new Error("Claude Code request is missing its initial user message");
   }
-  if (messages) restoreCanonicalUserContent(messages, frames);
+  restoreCanonicalUserContent(messages, frames);
 
-  if (initialSystemMessages?.length && messages) {
+  if (initialSystemMessages?.length) {
     let systemEnd = 1;
     while (messages[systemEnd]?.role === "system") systemEnd += 1;
-    messages.splice(1, systemEnd - 1, ...(structuredClone(initialSystemMessages) as NativeRequestMessage[]));
+    const restored = structuredClone(initialSystemMessages) as NativeRequestMessage[];
+    if (!nativeSystemInjections) for (const system of restored) delete system.output_config;
+    messages.splice(1, systemEnd - 1, ...restored);
 
     const initialText = initialSystemMessages
       .map((message) => contentText((message as NativeRequestMessage).content))
@@ -879,18 +924,24 @@ export function rewriteInitialRequest(
     }
   }
 
+  const date = takeDateReminder(messages);
   if (nativeSystemInjections) {
-    messages = injectNativeSystemMessages(messages!, nativeSystemInjections);
+    messages = injectNativeSystemMessages(messages, nativeSystemInjections);
     payload.messages = messages;
     normalizeLeadingSystemCache(payload.system);
   }
-  if (initialSystemMessages?.length || nativeSystemInjections) setReplayCacheBreakpoints(messages!);
+  if (initialSystemMessages?.length || nativeSystemInjections) setReplayCacheBreakpoints(messages);
+  // A new date belongs after the cache prefix: it moves with the newest turn.
+  if (date) messages.push({ role: "system", content: date });
+  capCacheBreakpoints(payload.tools, payload.system, messages);
 
   return Buffer.from(JSON.stringify(payload));
 }
 
 const CLAUDE_PROCESS_MAX_AGE_MS = 5 * 60 * 1_000;
 const MAX_CACHED_CLAUDE_PROCESSES = 2;
+const CLAUDE_SHUTDOWN_GRACE_MS = 750;
+const TRANSIENT_STREAM_ERRORS = new Set(["api_error", "overloaded_error"]);
 
 interface ClaudeLaunchPlan {
   env: Record<string, string>;
@@ -917,7 +968,7 @@ function frameHistoryHash(frames: NativeFrame[]): string {
   return digest(
     frames.map((frame) => ({
       type: frame.type,
-      message: frame.message,
+      message: { role: frame.message.role, content: frame.message.content },
     })),
   );
 }
@@ -950,6 +1001,7 @@ class ClaudeProcess {
   private tipHash?: string;
   private expiryTimer?: NodeJS.Timeout;
   private closed = false;
+  private closing?: Promise<void>;
   private delivered = false;
   private stderr = "";
 
@@ -963,6 +1015,9 @@ class ClaudeProcess {
     private readonly exitOutcome: Promise<{ code?: number; error?: Error }>,
     private readonly timeoutMs: number,
   ) {
+    // A write callback receives its own error; a late EPIPE must not become
+    // an unhandled stream event when a worker exits between writes.
+    child.stdin?.on("error", () => {});
     child.stderr?.setEncoding("utf8");
     child.stderr?.on("data", (chunk: string) => (this.stderr = (this.stderr + chunk).slice(-65_536)));
   }
@@ -1066,7 +1121,7 @@ class ClaudeProcess {
   }
 
   isAlive(): boolean {
-    return !this.closed && this.child.exitCode === null && !!this.child.stdin?.writable;
+    return !this.closed && this.child.exitCode === null && this.child.signalCode === null && !!this.child.stdin?.writable;
   }
 
   isExpired(now = Date.now()): boolean {
@@ -1184,7 +1239,7 @@ class ClaudeProcess {
 
       let message: NativeMessage | undefined;
       if (this.relay.used) {
-        if (this.relay.status !== 200 || !this.relay.capture.complete || !this.relay.capture.message) {
+        if (this.relay.status !== 200 || !this.relay.capture.complete || !this.relay.capture.message || this.relay.capture.error) {
           let detail = `status ${this.relay.status ?? "unknown"}, capture ${this.relay.capture.complete ? "complete" : "incomplete"}`;
           if (this.relay.failure) detail += `, relay failure ${this.relay.failure}`;
           if (this.relay.denied) detail += `, native retries denied ${this.relay.denied}`;
@@ -1200,7 +1255,8 @@ class ClaudeProcess {
             // The connection to Anthropic failed before any response status.
             throw new Error(`Claude Code upstream connection lost before a response (${detail})`);
           }
-          if (this.relay.status !== undefined && this.relay.status >= 500) {
+          if ((this.relay.status !== undefined && this.relay.status >= 500) ||
+              TRANSIENT_STREAM_ERRORS.has(this.relay.capture.errorType ?? "")) {
             // 5xx such as 529 (overloaded) are transient regardless of the body.
             throw new Error(`Claude Code upstream server error (${detail})`);
           }
@@ -1259,18 +1315,35 @@ class ClaudeProcess {
     }
   }
 
-  async close(): Promise<void> {
-    this.closeNow();
-    await Promise.allSettled([this.readTask, this.exitOutcome, this.relay.close()]);
-    await rm(this.root, { recursive: true, force: true });
+  close(force = false): Promise<void> {
+    if (force) this.closeNow();
+    return this.closing ??= (async () => {
+      let timer: NodeJS.Timeout | undefined;
+      if (!this.closed) {
+        this.markClosed();
+        // EOF lets Claude Code clean up its session socket. Never wait for an
+        // unresponsive worker indefinitely, and do not drain an aborted turn.
+        this.child.stdin?.end();
+        timer = setTimeout(() => killProcessTree(this.child), CLAUDE_SHUTDOWN_GRACE_MS);
+      }
+      try {
+        await Promise.allSettled([this.readTask, this.exitOutcome, this.relay.close()]);
+      } finally {
+        clearTimeout(timer);
+        await rm(this.root, { recursive: true, force: true });
+      }
+    })();
   }
 
-  private closeNow(): void {
-    if (this.closed) return;
+  private markClosed(): void {
     this.closed = true;
     this.clearExpiryTimer();
     this.relay.abort();
-    if (this.child.exitCode === null) killProcessTree(this.child);
+  }
+
+  private closeNow(): void {
+    if (!this.closed) this.markClosed();
+    killProcessTree(this.child);
   }
 
   private async exitError(fallback: string): Promise<Error> {
@@ -1313,14 +1386,14 @@ async function expireProcess(sessionId: string, worker: ClaudeProcess): Promise<
 }
 
 /** Drop a worker from the warm cache (if it is still there) and close it. */
-async function discardProcess(acquired: AcquiredProcess): Promise<void> {
+async function discardProcess(acquired: AcquiredProcess, force = false): Promise<void> {
   const { sessionId, worker } = acquired;
   if (sessionId && processCache.get(sessionId) === worker) {
     await withManagerLock(() => {
       if (processCache.get(sessionId) === worker) processCache.delete(sessionId);
     });
   }
-  await worker.close();
+  await worker.close(force);
 }
 
 async function acquireProcess(input: RunClaudeInput, plan: ClaudeLaunchPlan): Promise<AcquiredProcess> {
@@ -1376,7 +1449,7 @@ export async function closeClaudeProcesses(sessionId?: string): Promise<void> {
     processCache.clear();
     return all;
   });
-  await Promise.allSettled(workers.map((worker) => worker.close()));
+  await Promise.allSettled(workers.map((worker) => worker.close(worker.busy)));
 }
 
 /** Test/debug visibility without exposing child processes themselves. */
@@ -1410,7 +1483,7 @@ export async function runClaudeRequest(input: RunClaudeInput): Promise<RunClaude
     }
     return output;
   } catch (error) {
-    await discardProcess(acquired);
+    await discardProcess(acquired, true);
     // A warm process can hold stale hidden state. If it failed before streaming
     // or reaching the API, nothing was shown or charged, so replay once on a fresh process.
     if (acquired.continuation && !acquired.worker.startedOutput && !input.signal?.aborted) {

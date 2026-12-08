@@ -6,7 +6,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/earendil-works/pi-claude-code.git"
+    "url": "git+https://github.com/huaxel/pi-claude-code.git"
   },
   "publishConfig": {
     "access": "public"

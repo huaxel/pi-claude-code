@@ -24,7 +24,9 @@ headers do pass transiently through the local turn relay described below.
 The provider has an ambient API-key-style auth method without a login flow. Its
 `check()` runs `claude auth status` and reports the provider as configured only
 when Claude Code is installed and logged in, so Pi hides the models otherwise.
-Requests resolve to a placeholder key. It reports Claude
+Overlapping checks for the same environment and directory share a probe;
+successful results are reused for three seconds. Requests resolve to a
+placeholder key. It reports Claude
 subscription logins as OAuth-shaped auth so that Pi labels list-price accounting
 as a subscription. The provider also declares an `oauth` method, marked
 `isSubscription`, only so Pi's subscription-aware UI works. Its `login()` never
@@ -51,7 +53,9 @@ Linear conversations may reuse a warm Claude Code process. Only exact linear
 continuations reuse one. Branches, edits, configuration changes, errors, and
 tool-use boundaries fall back to a fresh process, which replays Pi's full
 conversation. At most two processes are retained, and no process is retained
-for more than five minutes.
+for more than five minutes. Idle and one-shot workers get a short window to
+exit on stdin EOF so Claude Code can clean up its session socket. Cancellation
+and failed turns terminate the process tree immediately.
 
 ## Local turn relay
 
@@ -74,13 +78,13 @@ tool execution. In particular, it:
   account email, attachments). The relay matches Pi's blocks to Claude Code's
   in order and drops the rest. It keeps Claude Code's copies of images, because
   it may have downscaled them and added a note on how to map coordinates back
-  to the original. Workers also disable auto-memory and CLAUDE.md loading, so
-  those reminders are not created in the first place. If a request no longer
+  to the original. Workers disable auto-memory, CLAUDE.md loading, attachments,
+  and the silent-turn reminder. If a request no longer
   lines up with Pi's history, the turn fails rather than sending a guess;
 - records Claude Code's initial native system messages (environment, date),
   then restores their stable layout during full-history replay. It also adjusts
   cache breakpoints so tool rounds do not continually invalidate the
-  prompt-cache prefix;
+  prompt-cache prefix, and enforces the four-breakpoint limit across the request;
 - injects supported mid-conversation tool additions and removals at their
   original assistant boundaries and adds the corresponding Anthropic beta
   header; and

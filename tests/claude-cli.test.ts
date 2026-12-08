@@ -371,6 +371,7 @@ import readline from "node:readline";
 import {appendFileSync, readFileSync} from "node:fs";
 if ("ANTHROPIC_API_KEY" in process.env) throw new Error("API key leaked to Claude child");
 if (process.argv.includes("auth") && process.argv.includes("status")) {
+  if (process.env.AUTH_LOG) appendFileSync(process.env.AUTH_LOG, "status\\n");
   console.log(JSON.stringify({loggedIn: true, authMethod: "claude.ai", subscriptionType: "test"}));
   process.exit(0);
 }
@@ -382,6 +383,8 @@ if (process.argv.includes("--system-prompt-file")) {
 if (process.cwd() !== process.env.EXPECTED_CWD) throw new Error(\`wrong cwd: \${process.cwd()}\`);
 if (process.env.CLAUDE_CODE_ENTRYPOINT !== "pi-agent") throw new Error(\`wrong entrypoint: \${process.env.CLAUDE_CODE_ENTRYPOINT}\`);
 if (process.env.CLAUDE_CODE_DISABLE_FILE_MENTIONS !== "1") throw new Error("file mentions enabled");
+if (process.env.CLAUDE_CODE_DISABLE_ATTACHMENTS !== "1") throw new Error("attachments enabled");
+if (process.env.CLAUDE_CODE_SILENT_TURN_REMINDER !== "off") throw new Error("silent turn reminder enabled");
 if (process.env.PROCESS_LOG) appendFileSync(process.env.PROCESS_LOG, \`\${process.pid}\\n\`);
 const systemIndex = process.argv.indexOf("--system-prompt-file");
 if (systemIndex >= 0 && readFileSync(process.argv[systemIndex + 1], "utf8") !== process.env.EXPECTED_SYSTEM_PROMPT) {
@@ -448,6 +451,7 @@ for await (const line of input) {
   if (process.env.STALE_RESULT === "foreign") console.log(JSON.stringify({...strayResult, user_message_uuids: ["other"]}));
   if (process.env.STALE_RESULT === "bare") console.log(JSON.stringify(strayResult));
 }
+if (process.env.EXIT_LOG) appendFileSync(process.env.EXIT_LOG, "eof");
 `,
     "utf8",
   );
@@ -461,17 +465,24 @@ for await (const line of input) {
 
   const events: string[] = [];
   const originalApiKey = process.env.ANTHROPIC_API_KEY;
+  const originalAuthLog = process.env.AUTH_LOG;
+  const authLog = join(root, "auth.log");
+  const exitLog = join(root, "exit.log");
   try {
     process.env.ANTHROPIC_API_KEY = "pi-test-dummy";
     const provider = createClaudeCodeProvider();
-    const authCheck = await provider.auth.apiKey?.check?.({
+    process.env.AUTH_LOG = authLog;
+    const check = () => provider.auth.apiKey?.check?.({
       ctx: {
         env: async (name) => (name === "PI_CLAUDE_CODE_COMMAND" ? executable : undefined),
         fileExists: async () => false,
       },
       signal: new AbortController().signal,
     });
-    assert.equal(authCheck?.type, "oauth");
+    const authChecks = await Promise.all(Array.from({ length: 12 }, check));
+    assert.deepEqual(authChecks.map((auth) => auth?.type), Array(12).fill("oauth"));
+    assert.equal((await check())?.type, "oauth");
+    assert.equal(await readFile(authLog, "utf8"), "status\n");
     assert.equal(provider.auth.oauth?.isSubscription, true);
     await assert.rejects(
       provider.auth.oauth!.login({
@@ -511,6 +522,7 @@ for await (const line of input) {
       env: {
         PI_CLAUDE_CODE_COMMAND: executable,
         EXPECTED_CWD: workingRoot,
+        EXIT_LOG: exitLog,
         EXPECTED_SYSTEM_PROMPT: "system",
       },
       timeoutMs: 5_000,
@@ -521,6 +533,7 @@ for await (const line of input) {
     assert.equal(result.usage.input_tokens, 3);
     assert.equal(result.relay.upstreamRequests, 0);
     assert.equal(events.at(-1), "message_stop");
+    assert.equal(await readFile(exitLog, "utf8"), "eof");
 
     const processLog = join(root, "processes.log");
     const common = {
@@ -667,6 +680,8 @@ for await (const line of input) {
   } finally {
     if (originalApiKey === undefined) delete process.env.ANTHROPIC_API_KEY;
     else process.env.ANTHROPIC_API_KEY = originalApiKey;
+    if (originalAuthLog === undefined) delete process.env.AUTH_LOG;
+    else process.env.AUTH_LOG = originalAuthLog;
     await closeClaudeProcesses();
     await rm(root, { recursive: true, force: true });
   }
@@ -800,4 +815,71 @@ test("reports upstream 5xx as retryable and keeps 4xx non-retryable", async () =
   });
   assert.match(invalid.message, /Incomplete Claude Code upstream response \(status 400.*upstream said: bad request/);
   assert.equal(invalid.retryable, false);
+});
+
+test("accepts a string first prompt and keeps the original image note in a tool result", () => {
+  const user = { role: "user", content: [text("/path/to/image.png")] };
+  const image = { type: "image", source: { type: "base64", media_type: "image/png", data: "AAAA" } };
+  const scaled = { ...image, source: { ...image.source, data: "BBBB" } };
+  const note = text("[Image: original 728x2490, displayed at 585x2000. Multiply coordinates by 1.24 to map to original image.]");
+  const call = { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "read", input: {} }] };
+  const result = (blocks: unknown[]) => ({ role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: blocks }] });
+  assert.deepEqual(
+    rewrite([{ ...user, content: "/path/to/image.png" }, call, result([scaled, note, text(memory)])],
+      framesFor([user, call, result([image, note])])),
+    [user, call, result([scaled, note])],
+  );
+});
+
+test("normalizes moving native dates without losing a date change or a Pi system update", () => {
+  const initialDate = "Today's date is 2026-12-07.";
+  const currentDate = "Today's date is 2026-12-08.";
+  const nativeDate = (content: string) => ({ role: "system", content });
+  const user = { role: "user", content: [text("go")] };
+  const next = { role: "user", content: [text("next")] };
+  const assistant = { role: "assistant", content: [text("done")] };
+  const snapshot = [{ ...nativeDate(`environment\n${initialDate}`), output_config: { effort: "low" } }];
+  const frames = framesFor([user, assistant, next]);
+  const cold = rewrite([user, nativeDate(initialDate), assistant, next, nativeDate(currentDate)], frames, snapshot);
+  const warm = rewrite([user, nativeDate(initialDate), assistant, nativeDate(currentDate), next], frames, snapshot);
+  assert.deepEqual(cold, warm);
+  assert.equal(cold[1]!.content, `environment\n${initialDate}`);
+  assert.ok(!("output_config" in cold[1]!));
+  assert.deepEqual(cold.at(-1), nativeDate(currentDate));
+  const injected = rewrite([user, nativeDate(initialDate), assistant, nativeDate(initialDate), next], frames, snapshot,
+    [{ beforeAssistant: null, content: [text(currentDate)] }]);
+  assert.deepEqual(withoutMarkers(injected.at(-1)), { role: "system", content: [text(currentDate)] });
+});
+
+test("keeps at most four breakpoints in prompt order without altering tool arguments", () => {
+  const marker = { type: "ephemeral" };
+  const marked = (label: string) => ({ ...text(label), cache_control: marker });
+  const messages = [
+    { role: "user", content: [marked("first")] },
+    { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "read", input: { cache_control: 42 } }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "ok", cache_control: marker }] },
+    { role: "system", content: [marked("final")] },
+  ];
+  const tools = [{ name: "read", cache_control: marker }];
+  const system = [marked("identity"), marked("prompt")];
+  const result = JSON.parse(rewriteInitialRequest(Buffer.from(JSON.stringify({ messages, tools, system })), framesFor(messages), undefined).toString());
+  assert.equal(result.tools[0].cache_control, undefined);
+  assert.equal(result.system[0].cache_control, undefined);
+  assert.deepEqual(result.system[1].cache_control, marker);
+  assert.deepEqual(result.messages[0].content[0].cache_control, marker);
+  assert.equal(result.messages[1].content[0].input.cache_control, 42);
+  assert.deepEqual(result.messages[2].content[0].cache_control, marker);
+  assert.deepEqual(result.messages[3].content[0].cache_control, marker);
+});
+
+test("classifies transient SSE errors even with HTTP 200", async () => {
+  for (const [type, retryable] of [["api_error", true], ["overloaded_error", true], ["invalid_request_error", false]] as const) {
+    const result = await failingUpstreamTurn(async (request, response) => {
+      for await (const _chunk of request);
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      response.end(`event: error\ndata: ${JSON.stringify({ type: "error", error: { type, message: "error detail" } })}\n\n`);
+    });
+    assert.match(result.message, new RegExp(retryable ? "upstream server error" : "Incomplete Claude Code upstream response"));
+    assert.equal(result.retryable, retryable);
+  }
 });

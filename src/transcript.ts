@@ -14,7 +14,7 @@ import {
   type Tool,
   type ToolResultMessage,
 } from "@earendil-works/pi-ai";
-import { supportsAdaptiveThinking, supportsDisabledThinking } from "./model-catalog.ts";
+import { nativeModel, supportsAdaptiveThinking, supportsDisabledThinking } from "./model-catalog.ts";
 import type { NativeContentBlock, NativeFrame, NativeMessage } from "./native-types.ts";
 
 export const TOOL_PREFIX = "mcp__pi__";
@@ -56,7 +56,9 @@ function sanitizeSurrogates(text: string): string {
 }
 
 function nativeToolUseId(id: string): string {
-  return id.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
+  if (/^[A-Za-z0-9_-]{1,64}$/u.test(id)) return id;
+  const digest = createHash("sha256").update(id).digest("hex").slice(0, 16);
+  return `${id.replace(/[^A-Za-z0-9_-]/gu, "_").slice(0, 47)}_${digest}`;
 }
 
 // Use the same short name in the inventory and replay, independent of tool order.
@@ -67,33 +69,53 @@ function wireToolName(name: string): string {
 }
 
 export function prepareMessages(messages: Message[], model: Model<any>): Message[] {
-  const toolCallIds = new Map<string, string>();
-  return messages.map((message) => {
-    if (message.role === "toolResult") {
-      const id = toolCallIds.get(message.toolCallId);
-      return id && id !== message.toolCallId ? { ...message, toolCallId: id } : message;
+  // Never replay a partial assistant stream. Every complete call must be
+  // answered exactly once before the next user or assistant turn.
+  const history: Message[] = [];
+  const pending = new Map<string, { id: string; tool: string; timestamp: number }>();
+  const flush = () => {
+    for (const { id, tool, timestamp } of pending.values()) {
+      history.push({
+        role: "toolResult", toolCallId: id, toolName: tool, timestamp, isError: true,
+        content: [{ type: "text", text: "No result provided" }],
+      });
     }
-    if (
-      message.role !== "assistant" ||
-      (message.provider === model.provider && message.api === model.api && message.model === model.id)
-    ) {
-      return message;
+    pending.clear();
+  };
+  for (const message of messages) {
+    if (message.role === "assistant") {
+      if (message.stopReason === "error" || message.stopReason === "aborted" || message.stopReason === "pending") continue;
+      flush();
+      const sameModel = message.provider === model.provider && message.api === model.api && message.model === model.id;
+      const content = message.content.flatMap((block): AssistantMessage["content"] => {
+        if (block.type === "toolCall") {
+          const id = sameModel ? block.id : nativeToolUseId(block.id);
+          pending.set(block.id, { id, tool: block.name, timestamp: message.timestamp });
+          if (sameModel) return [block];
+          const { thoughtSignature, ...toolCall } = block;
+          return [{ ...toolCall, id }];
+        }
+        if (sameModel) return [block];
+        // Unlike visible text, signatures and thinking belong to a single model.
+        return block.type === "text" ? [{ type: "text", text: block.text }] : [];
+      });
+      history.push(sameModel ? message : {
+        ...message,
+        diagnostics: message.diagnostics?.filter((item) => item.type !== NATIVE_REPLAY_DIAGNOSTIC),
+        content,
+      });
+    } else if (message.role === "toolResult") {
+      const call = pending.get(message.toolCallId);
+      if (!call) continue;
+      pending.delete(message.toolCallId);
+      history.push(call.id === message.toolCallId ? message : { ...message, toolCallId: call.id });
+    } else {
+      if (message.role === "user") flush();
+      history.push(message);
     }
-    return {
-      ...message,
-      diagnostics: message.diagnostics?.filter((item) => item.type !== NATIVE_REPLAY_DIAGNOSTIC),
-      content: message.content.flatMap((block): AssistantMessage["content"] => {
-        // Like pi-ai, drop thinking from other models: signatures only validate
-        // for their own model, and replaying it as text reads as visible reply.
-        if (block.type === "thinking") return [];
-        if (block.type === "text") return [{ type: "text", text: block.text }];
-        const id = nativeToolUseId(block.id);
-        toolCallIds.set(block.id, id);
-        const { thoughtSignature, ...toolCall } = block;
-        return [{ ...toolCall, id }];
-      }),
-    };
-  });
+  }
+  flush();
+  return history;
 }
 
 function clone<T>(value: T): T {
@@ -146,25 +168,24 @@ function imageBlock(block: ImageContent): Record<string, unknown> {
 }
 
 function userContent(content: string | (TextContent | ImageContent)[]): unknown[] {
-  if (typeof content === "string") return content ? [{ type: "text", text: sanitizeSurrogates(content) }] : [];
-  return content.map((block) =>
-    block.type === "text" ? { type: "text", text: sanitizeSurrogates(block.text) } : imageBlock(block),
+  if (typeof content === "string") return content.trim() ? [{ type: "text", text: sanitizeSurrogates(content) }] : [];
+  return content.flatMap((block): unknown[] =>
+    block.type === "text" ? (block.text.trim() ? [{ type: "text", text: sanitizeSurrogates(block.text) }] : []) : [imageBlock(block)],
   );
 }
 
 function toolResultContent(message: ToolResultMessage): string | unknown[] {
+  // Claude Code flattens failed results to text before the relay sees them.
+  // Use that form from the start so the canonical content can still align.
   const hasImages = message.content.some((block) => block.type === "image");
-  if (!hasImages) {
-    return sanitizeSurrogates(
-      message.content
-        .filter((block): block is TextContent => block.type === "text")
-        .map((block) => block.text)
-        .join("\n"),
-    );
+  if (message.isError || !hasImages) {
+    const text = message.content
+      .filter((block): block is TextContent => block.type === "text")
+      .map((block) => block.text)
+      .join("\n");
+    return sanitizeSurrogates(message.isError && !text.trim() ? "Tool returned an error without text" : text);
   }
-  return message.content.map((block) =>
-    block.type === "text" ? { type: "text", text: sanitizeSurrogates(block.text) } : imageBlock(block),
-  );
+  return userContent(message.content);
 }
 
 function canonicalAssistantContent(message: AssistantMessage): NativeContentBlock[] {
@@ -172,7 +193,7 @@ function canonicalAssistantContent(message: AssistantMessage): NativeContentBloc
   for (const block of message.content) {
     if (block.type === "text" && block.text.trim()) {
       blocks.push({ type: "text", text: sanitizeSurrogates(block.text) });
-    } else if (block.type === "thinking" && block.thinking.trim() && block.thinkingSignature) {
+    } else if (block.type === "thinking" && block.thinkingSignature) {
       if (block.redacted) {
         blocks.push({ type: "redacted_thinking", data: block.thinkingSignature });
       } else {
@@ -195,6 +216,10 @@ function canonicalAssistantContent(message: AssistantMessage): NativeContentBloc
 }
 
 function assistantContent(message: AssistantMessage): NativeContentBlock[] {
+  // Older Claude Code versions emit a placeholder that they themselves drop
+  // on replay. Drop it before grouping the user messages on either side.
+  if (message.provider === "claude-code" && message.content.length === 1 &&
+      message.content[0]?.type === "text" && message.content[0].text.trim() === "(no content)") return [];
   const carrier = replayCarrier(message);
   if (carrier && projectionsEqual(assistantProjection(message), carrier.projection)) {
     return clone(carrier.message.content);
@@ -242,9 +267,18 @@ export function prepareFrames(messages: Message[]): NativeFrame[] {
     if (blocks.length === 0) continue;
     const previous = frames.at(-1);
     if (role === "user" && previous?.type === "user") {
+      const last = previous.message.content.at(-1) as { type?: string } | undefined;
+      const first = blocks[0] as { type: string; text?: string };
+      if (last?.type === "text" && first.type === "text" && first.text && !/^\s/u.test(first.text)) {
+        blocks[0] = { ...first, text: `\n\n${first.text}` };
+      }
       previous.message.content.push(...blocks);
     } else {
-      frames.push({ type: role, message: { role, content: blocks } });
+      const capturedModel = message.role === "assistant" ? replayCarrier(message)?.message.model : undefined;
+      const model = message.role === "assistant" && message.provider === "claude-code"
+        ? (typeof capturedModel === "string" && capturedModel ? capturedModel : nativeModel(message.model))
+        : undefined;
+      frames.push({ type: role, message: { role, content: blocks, ...(model ? { model } : {}) } });
     }
   }
 

@@ -34,12 +34,24 @@ execution. Claude Code only talks to the model. It never runs tools itself.
   ```
 
 - A Claude subscription that you are logged into with Claude Code
+- An up-to-date Claude Code CLI. If replay reports a different number of user
+  messages than Pi's history, check `claude --version` and update Claude Code
+  before retrying. This error can also indicate a replay compatibility bug.
 
 ## Installation
 
+Install the [maintained fork](https://github.com/huaxel/pi-claude-code), not
+alongside [upstream](https://github.com/earendil-works/pi-claude-code). Both
+register the same `claude-code` provider. If you already have upstream
+installed, remove its exact source as shown by `pi list` before installing:
+
 ```sh
-pi install https://github.com/earendil-works/pi-claude-code
+pi install git:github.com/huaxel/pi-claude-code@main
 ```
+
+`main` tracks the latest changes. For a stable install or managed Pi settings,
+replace `main` with a tested commit SHA and use that source in `packages`.
+Restart Pi or use `/reload`. To roll back, restore the previous package source.
 
 Then pick a model from the **Claude Code Subscription (Experimental)** provider
 in Pi.

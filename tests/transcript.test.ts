@@ -85,6 +85,7 @@ test("replays native signed blocks only while the visible projection is unchange
   };
   const native = {
     id: "m1",
+    model: "claude-sonnet-5-5",
     role: "assistant" as const,
     content: [
       { type: "thinking" as const, thinking: "private", signature: "signed", extra: "preserved" },
@@ -101,6 +102,7 @@ test("replays native signed blocks only while the visible projection is unchange
     assistant,
     { role: "user", content: "again", timestamp: 2 },
   ]);
+  assert.equal(original[1]?.message.model, native.model);
   assert.equal((original[1]?.message.content[0] as { extra?: string }).extra, "preserved");
 
   assistant.content[1] = { type: "text", text: "edited" };
@@ -325,4 +327,60 @@ test("keeps valid names and aliases long names without conflating shared prefixe
     assert.equal(piNames.get(name), names[i]);
   });
   assert.throws(() => prepareTools([tool("probe"), tool("probe")]), /Duplicate/);
+});
+
+test("recovers interrupted history, fills missing results and ignores orphaned or duplicate results", () => {
+  const model = { id: "claude-sonnet-5-5", api: "claude-code-stream-json", provider: "claude-code" } as Model<any>;
+  const call = (id: string) => ({ type: "toolCall" as const, id, name: "read", arguments: {} });
+  const assistant: AssistantMessage = {
+    role: "assistant", model: model.id, api: model.api, provider: model.provider,
+    timestamp: 2, usage, stopReason: "toolUse", content: [call("answered"), call("missing")],
+  };
+  const result = (id: string): Message => ({
+    role: "toolResult", toolCallId: id, toolName: "read", timestamp: 3, isError: false,
+    content: [{ type: "text", text: "result" }],
+  });
+  const history: Message[] = [
+    { role: "user", timestamp: 1, content: "first" }, assistant, result("answered"), result("answered"),
+    { ...assistant, stopReason: "aborted", content: [call("partial")] }, result("partial"),
+    { role: "user", timestamp: 4, content: "next" },
+  ];
+  const original = structuredClone(history);
+  const frames = prepareFrames(prepareMessages(history, model));
+  assert.equal(frames.length, 3);
+  assert.equal(frames[1]!.message.model, "claude-sonnet-5-5");
+  assert.deepEqual(frames[2]!.message.content, [
+    { type: "tool_result", tool_use_id: "answered", content: "result", is_error: false },
+    { type: "tool_result", tool_use_id: "missing", content: "No result provided", is_error: true },
+    { type: "text", text: "next" },
+  ]);
+  assert.deepEqual(history, original);
+});
+
+test("drops blank blocks and native empty turns without joining words across prompts", () => {
+  const frames = prepareFrames([
+    { role: "user", timestamp: 1, content: [{ type: "text", text: " " }, { type: "text", text: "summarize" }] },
+    { role: "assistant", timestamp: 2, provider: "claude-code", api: "claude-code-stream-json",
+      model: "default", content: [{ type: "text", text: "(no content)" }], usage, stopReason: "stop" },
+    { role: "user", timestamp: 3, content: "notes" },
+  ]);
+  assert.deepEqual(frames, [{ type: "user", message: { role: "user", content: [
+    { type: "text", text: "summarize" }, { type: "text", text: "\n\nnotes" },
+  ] } }]);
+});
+
+test("uses text for failed tool results with images but keeps successful image results", () => {
+  const content = [
+    { type: "text" as const, text: "partial output" },
+    { type: "image" as const, data: "AAAA", mimeType: "image/png" },
+    { type: "text" as const, text: "tool failed" },
+  ];
+  const frames = (isError: boolean) => prepareFrames([{
+    role: "toolResult", toolCallId: "t1", toolName: "preview", timestamp: 1, content, isError,
+  }]);
+  assert.deepEqual(frames(true)[0]!.message.content, [{
+    type: "tool_result", tool_use_id: "t1", is_error: true, content: "partial output\ntool failed",
+  }]);
+  assert.deepEqual((frames(false)[0]!.message.content[0] as { content: { type: string }[] }).content.map(({ type }) => type),
+    ["text", "image", "text"]);
 });

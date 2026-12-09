@@ -477,6 +477,9 @@ for await (const line of input) {
   }
   if (frame.type !== "user") continue;
   queryCount += 1;
+  if (frame.message?.content?.some?.(block => block.type === "text" && block.text === "oversized-stdout")) {
+    console.log(JSON.stringify({type: "system", detail: "x".repeat(32 * 1024 * 1024)}));
+  }
   const requestedTool = frame.message?.content?.some?.(block => block.type === "text" && block.text === "call-tool");
   const text = queryCount === 1 ? "ok" : \`ok\${queryCount}\`;
   const id = queryCount === 1 ? "m_fake" : \`m_fake_\${queryCount}\`;
@@ -773,6 +776,27 @@ if (process.env.EXIT_LOG) appendFileSync(process.env.EXIT_LOG, "eof");
       ],
     });
     assert.equal(resumed.message.id, "m_fake_2");
+
+    // A framing failure is not stale history: do not replay it on a second
+    // worker. The next request in the same session must still be usable.
+    await closeClaudeProcesses();
+    const overflow = { ...common, sessionId: "overflow-session" };
+    const prime = await runClaudeRequest({ ...overflow, frames: [userFrame("prime")] });
+    const beforeOverflow = await readFile(processLog, "utf8");
+    const overflowPid = Number(beforeOverflow.trim().split("\n").at(-1));
+    await assert.rejects(runClaudeRequest({
+      ...overflow,
+      frames: [
+        { ...userFrame("prime"), shouldQuery: false },
+        { type: "assistant", message: { role: "assistant", content: prime.message.content } },
+        userFrame("oversized-stdout"),
+      ],
+    }), /Agent frame exceeds 33554432 bytes/);
+    assert.equal(await readFile(processLog, "utf8"), beforeOverflow, "overflow must not trigger a replay");
+    assert.equal(cachedClaudeProcessCount(), 0);
+    assert.throws(() => process.kill(overflowPid, 0), { code: "ESRCH" });
+    const recovered = await runClaudeRequest({ ...overflow, frames: [userFrame("after overflow")] });
+    assert.equal(recovered.message.id, "m_fake");
 
     // A native error assistant reports its text, not an incomplete response.
     await assert.rejects(

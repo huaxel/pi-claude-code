@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
 import { spawn, type ChildProcess } from "node:child_process";
 import { registerSessionResourceCleanup } from "@earendil-works/pi-ai";
-import { startAgentProcess, type AgentProcess } from "@juanbenjumea/pi-agent-runtime";
+import { FrameTooLargeError, readFrames, startAgentProcess, type AgentProcess } from "@juanbenjumea/pi-agent-runtime";
 import { TurnRelay } from "./turn-relay.ts";
 import { usageCreditsAllowed, usageCreditsChargeError, type RateLimitInfo } from "./billing.ts";
 import { envFlagEnabled } from "./env.ts";
@@ -973,6 +973,7 @@ export function rewriteInitialRequest(
 
 const CLAUDE_PROCESS_MAX_AGE_MS = 5 * 60 * 1_000;
 const MAX_CACHED_CLAUDE_PROCESSES = 2;
+const MAX_CLAUDE_FRAME_BYTES = 32 * 1024 * 1024;
 const CLAUDE_SHUTDOWN_GRACE_MS = 750;
 const TRANSIENT_STREAM_ERRORS = new Set(["api_error", "overloaded_error"]);
 
@@ -1116,7 +1117,7 @@ class ClaudeProcess {
         windowsVerbatimArguments: invocation.windowsVerbatimArguments,
       });
       const queue = new AsyncQueue<NativeOutputEvent>();
-      const reader = createInterface({ input: child.stdout, crlfDelay: Infinity });
+      const reader = readFrames(child.stdout, { maxFrameBytes: MAX_CLAUDE_FRAME_BYTES });
       const readTask = (async () => {
         try {
           for await (const line of reader) {
@@ -1130,6 +1131,10 @@ class ClaudeProcess {
           queue.end();
         } catch (error) {
           queue.end(error instanceof Error ? error : new Error(String(error)));
+          if (error instanceof FrameTooLargeError) {
+            // Breaking stdout alone does not stop a worker, especially between turns.
+            void child?.stop({ graceful: false }).catch(() => {});
+          }
         }
       })();
       return new ClaudeProcess(plan.fingerprint, root, child, relay, queue, readTask, plan.timeoutMs);
@@ -1509,7 +1514,10 @@ export async function runClaudeRequest(input: RunClaudeInput): Promise<RunClaude
     await discardProcess(acquired, true);
     // A warm process can hold stale hidden state. If it failed before streaming
     // or reaching the API, nothing was shown or charged, so replay once on a fresh process.
-    if (acquired.continuation && !acquired.worker.startedOutput && !input.signal?.aborted) {
+    if (
+      !(error instanceof FrameTooLargeError) &&
+      acquired.continuation && !acquired.worker.startedOutput && !input.signal?.aborted
+    ) {
       return runClaudeRequest(input);
     }
     throw error;

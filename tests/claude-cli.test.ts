@@ -178,6 +178,50 @@ test("strips reminder blocks from text-array tool results and keeps Claude Code'
   ]);
 });
 
+test("keeps replaying a long session after Claude Code removes its oldest images", () => {
+  // Claude Code caps the images in one request. Past the cap it removes the
+  // oldest ones itself, so the request no longer holds every image Pi sent.
+  const removed =
+    "[media removed: request limit. You have already seen this, and what you concluded from it still stands. " +
+    "It made room for newer images and documents. Re-reading pushes out others and re-sends everything, so don't re-read them all.]";
+  const image = (data: string): Block => ({ type: "image", source: { type: "base64", media_type: "image/png", data } });
+  const toolUse = (id: string): WireMessage => ({
+    role: "assistant",
+    content: [{ type: "tool_use", id, name: "read", input: {} }],
+  });
+  const frames = framesFor([
+    { role: "user", content: [image("pasted-old"), text("compare these"), image("pasted-new")] },
+    toolUse("t1"),
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: [text("old screenshot"), image("old")] }] },
+    toolUse("t2"),
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "t2", content: [text("new screenshot"), image("new")] }] },
+  ]);
+
+  const rewritten = rewrite(
+    [
+      // A removed image in the user's own message leaves nothing behind.
+      { role: "user", content: [text(memory), text("compare these"), image("pasted-new")] },
+      toolUse("t1"),
+      // Inside a tool result, a note takes the removed image's place.
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: [text("old screenshot"), text(removed)] }] },
+      toolUse("t2"),
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "t2", content: [text("new screenshot"), image("new")] }] },
+    ],
+    frames,
+  );
+
+  // The removal is Claude Code's call: sending the image back would only hit
+  // the same limit, so the request goes out as Claude Code trimmed it.
+  assert.deepEqual(rewritten[0]?.content, [text("compare these"), image("pasted-new")]);
+  assert.deepEqual(rewritten[2]?.content, [
+    { type: "tool_result", tool_use_id: "t1", content: [text("old screenshot"), text(removed)] },
+  ]);
+  // Images that still fit are untouched.
+  assert.deepEqual(rewritten[4]?.content, [
+    { type: "tool_result", tool_use_id: "t2", content: [text("new screenshot"), image("new")] },
+  ]);
+});
+
 test("keeps user-authored reminder-like text and ordinary output unchanged", () => {
   const canonical = [
     { role: "user", content: [text("<system-reminder>mine</system-reminder>"), text("inspect")] },
@@ -732,6 +776,11 @@ for await (const line of input) {
         body: JSON.stringify({messages: [frame.message]}),
       });
       await response.text();
+      const status = response.headers.get("anthropic-ratelimit-unified-status");
+      const resetsAt = Number(response.headers.get("anthropic-ratelimit-unified-reset"));
+      if (status && !response.headers.get("x-test-no-native-limit-event")) {
+        console.log(JSON.stringify({type: "rate_limit_event", rate_limit_info: {status, resetsAt}}));
+      }
     } catch {}
   }
   console.log(JSON.stringify({type: "result", subtype: "error_during_execution", is_error: true}));
@@ -881,5 +930,47 @@ test("classifies transient SSE errors even with HTTP 200", async () => {
     });
     assert.match(result.message, new RegExp(retryable ? "upstream server error" : "Incomplete Claude Code upstream response"));
     assert.equal(result.retryable, retryable);
+  }
+});
+
+test("keeps image-only replay boundaries and does not steal media notes across text", () => {
+  const image = (data: string): Block => ({ type: "image", source: { type: "base64", media_type: "image/png", data } });
+  const removed = text("[media removed: request limit.]");
+  const first = { role: "user", content: [image("old")] };
+  const call = { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "read", input: {} }] };
+  const result = (content: Block[]) => ({ role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content }] });
+  const canonical = [first, call, result([image("old1"), text("between"), image("old2"), image("new")])];
+  const wire = [{ ...first, content: [text(memory)] }, call, result([text("between"), removed, image("scaled")])];
+  const rewritten = rewrite(wire, framesFor(canonical));
+  assert.deepEqual(rewritten[0]?.content, [text("[Image removed to fit the request's media limit.]")]);
+  assert.deepEqual(rewritten[2], result([text("between"), removed, image("scaled")]));
+  assert.throws(
+    () => rewrite([wire[0]!, call, result([image("old1"), text("between"), removed])], framesFor(canonical)),
+    /lost images outside the oldest-first order/,
+  );
+});
+
+test("reports a future plan-limit reset only on HTTP 429", async () => {
+  const now = Math.floor(Date.now() / 1000);
+  for (const [status, limit, reset, expectsWait] of [
+    [429, "rejected", now + 7200, true],
+    [429, "rejected", (now + 7200) * 1000, false],
+    [429, "rejected", now - 60, false],
+    [429, "allowed_warning", now + 7200, false],
+    [400, "rejected", now + 7200, false],
+  ] as const) {
+    const result = await failingUpstreamTurn(async (request, response) => {
+      for await (const _chunk of request);
+      response.writeHead(status, {
+        "content-type": "application/json",
+        "anthropic-ratelimit-unified-status": limit,
+        "anthropic-ratelimit-unified-reset": String(reset),
+        "x-test-no-native-limit-event": "1",
+      }).end(JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "limit detail" } }));
+    });
+    assert.match(result.message, new RegExp(`status ${status}.*limit detail`));
+    const wait = result.message.match(/, retry after (\d+)s\)$/);
+    if (expectsWait) assert.ok(Number(wait?.[1]) > 7100 && Number(wait?.[1]) <= 7200, result.message);
+    else assert.equal(wait, null, result.message);
   }
 });

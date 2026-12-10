@@ -37,6 +37,12 @@ environment is unchanged. Inherited auth-token, proxy, Bedrock, Vertex, and
 Foundry overrides are still rejected to avoid silently changing authentication
 or billing.
 
+## Output budget
+
+Requests use the catalog's output-token limit unless the caller supplies
+`maxTokens`. This keeps Claude Code's limit aligned with the one Pi uses to
+recognize truncated turns.
+
 ## Usage-credit guard
 
 Claude Code emits a `rate_limit_event` for each turn. If it reports
@@ -45,7 +51,20 @@ limits, and the turn fails with a non-retryable `Claude Code billing` error
 unless `PI_CLAUDE_CODE_ALLOW_USAGE_CREDITS` is set. Upstream rejections that
 ask for usage credits (for example third-party app classification) are
 rewritten into the same kind of error. The latest rate-limit status is attached
-to the assistant message as a `claude-code.rate-limit` diagnostic.
+to the assistant message as a `claude-code.rate-limit` diagnostic. A plan-limit
+HTTP 429 includes a reset wait when Claude Code or the upstream response
+reports a future reset. The hint does not change Pi's retry policy.
+
+## Working directory
+
+Claude Code tells the model the directory it was started in. Pi does not pass
+the session cwd to providers, so each request reads it from the `cwd` section
+of Pi's structured system prompt and starts Claude Code there. This keeps
+sessions created with `createAgentSession({ cwd })` in one Pi process in their
+own directories. The section is read by name, so `<cwd>` text elsewhere in the
+prompt is ignored. Without the section, or when it does not name an existing
+absolute directory, workers use Pi's process cwd; an unusable section adds a
+`claude-code.cwd-fallback` diagnostic to the assistant message.
 
 ## Process reuse
 
@@ -78,7 +97,9 @@ tool execution. In particular, it:
   account email, attachments). The relay matches Pi's blocks to Claude Code's
   in order and drops the rest. It keeps Claude Code's copies of images, because
   it may have downscaled them and added a note on how to map coordinates back
-  to the original. Workers disable auto-memory, CLAUDE.md loading, attachments,
+  to the original. Images pruned by Claude Code's oldest-first media limit
+  stay pruned, with a placeholder if a user message would otherwise be empty.
+  Workers disable auto-memory, CLAUDE.md loading, attachments,
   and the silent-turn reminder. If a request no longer
   lines up with Pi's history, the turn fails rather than sending a guess;
 - records Claude Code's initial native system messages (environment, date),
@@ -90,6 +111,15 @@ tool execution. In particular, it:
   header; and
 - ties cancellation to the active upstream socket as well as the Claude Code
   process.
+
+## Stored replay data
+
+When Pi's assistant message can reproduce the exact serialized native blocks,
+the extension stores a hash instead of another copy of those blocks. It also
+records the native model and whether tool calls need Claude's direct-caller
+marker. On replay, the hash must match before signed thinking is reused. If
+exact reconstruction is not possible, the extension keeps the full native
+carrier. Existing full carriers remain readable; no sessions are rewritten.
 
 ## Tool schemas
 

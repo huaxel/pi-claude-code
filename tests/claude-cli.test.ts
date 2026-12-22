@@ -1,21 +1,26 @@
 import assert from "node:assert/strict";
 import * as http from "node:http";
-import { chmod, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { isRetryableAssistantError, type AssistantMessage } from "@earendil-works/pi-ai";
+import { isRetryableAssistantError, type AssistantMessage, type Message } from "@earendil-works/pi-ai";
 import {
+  CLAUDE_PROCESS_IDLE_MS,
   cachedClaudeProcessCount,
+  deadCachedSessions,
+  claudeProcessRemainingLifetime,
   closeClaudeProcesses,
   discoverClaudeModels,
   getClaudeStatus,
+  pendingSpawnCount,
   rewriteInitialRequest,
   runClaudeRequest,
 } from "../src/claude-cli.ts";
 import type { NativeFrame } from "../src/native-types.ts";
 import { createClaudeCodeProvider } from "../src/provider.ts";
 import { prepareFrames } from "../src/transcript.ts";
+import { requestTrace } from "../src/trace.ts";
 
 type Block = Record<string, unknown>;
 type WireMessage = { role: string; content: unknown };
@@ -47,6 +52,58 @@ function rewrite(
 }
 
 const withoutMarkers = (value: unknown): unknown => JSON.parse(JSON.stringify(value, (key, child) => (key === "cache_control" ? undefined : child)));
+
+test("does not introduce a captured system role into a plain Haiku follow-up", () => {
+  // The role is what Haiku rejects, so it is what this rule must not bring back.
+  const wire = [
+    { role: "user", content: [text("remember jade")] },
+    { role: "assistant", content: [text("ready")] },
+    { role: "user", content: [text("recall the marker")] },
+  ];
+  const captured = [{ role: "system", content: [text("environment reminder")] }];
+  const rewritten = rewrite(wire, framesFor(wire), captured);
+  assert.deepEqual(rewritten.map((message) => message.role), ["user", "assistant", "user"]);
+  assert.deepEqual(withoutMarkers(rewritten), withoutMarkers(wire));
+});
+
+test("leaves Claude Code's cache layout alone when it does not restore the capture", () => {
+  // A deliberate coupling, not an oversight: the previous-query marker exists to
+  // align the replay with a restored prefix. With the capture withheld there is no
+  // restored prefix to align, so the body keeps the layout Claude Code sent and
+  // still caches on its own markers. The alternative, marking a prefix we did not
+  // build, is unmeasured and would move the cache of the model this rule protects.
+  const wire = [
+    { role: "user", content: [text("remember jade")] },
+    { role: "assistant", content: [text("ready")] },
+    { role: "user", content: [text("recall the marker")] },
+  ];
+  const captured = [{ role: "system", content: [text("environment reminder")] }];
+  assert.deepEqual(rewrite(wire, framesFor(wire), captured), wire);
+});
+
+test("restores the capture on the native path, which introduces the system role itself", () => {
+  // The other half of that rule: when Pi plans native system injections, the role
+  // is in the request regardless, so the capture has to come back or the cache
+  // prefix shifts. Without this the rule reads as "only restore when the body
+  // already has the role", which silently drops the capture on default/opus.
+  const wire = [
+    { role: "user", content: [text("remember jade")] },
+    { role: "assistant", content: [text("ready")] },
+    { role: "user", content: [text("recall the marker")] },
+  ];
+  const captured = [{ role: "system", content: [text("environment reminder")] }];
+  const injections = [{ beforeAssistant: null, content: [text("base is available")] }];
+  const rewritten = rewrite(wire, framesFor(wire), captured, injections);
+  assert.deepEqual(rewritten[1], captured[0]);
+  assert.deepEqual(withoutMarkers(rewritten.at(-1)), withoutMarkers({ role: "system", content: injections[0]!.content }));
+});
+
+test("warm Claude processes stay for the one-hour prompt-cache window", () => {
+  assert.equal(CLAUDE_PROCESS_IDLE_MS, 60 * 60 * 1_000);
+  assert.equal(claudeProcessRemainingLifetime(1_000, 1_000), CLAUDE_PROCESS_IDLE_MS);
+  assert.equal(claudeProcessRemainingLifetime(1_000, 1_000 + 59 * 60_000), 60_000);
+  assert.equal(claudeProcessRemainingLifetime(1_000, 1_000 + CLAUDE_PROCESS_IDLE_MS), 0);
+});
 
 test("stabilizes Claude Code's native replay reminders and cache breakpoint", () => {
   const initialSystemMessages = [
@@ -300,25 +357,6 @@ test("strips reminder blocks from text-array tool results and keeps Claude Code'
   ]);
 });
 
-test("keeps Pi's own image scale note exactly once in a tool result", () => {
-  const image = { type: "image", source: { type: "base64", media_type: "image/jpeg", data: "resized" } };
-  const note = text("[Image: original 2400x1784, displayed at 2000x1487. Multiply coordinates by 1.20 to map to original image.]");
-  const result = [text("Script completed\nOutput:\n"), text("[Image saved to /tmp/shot.jpg (image/jpeg, 57.1KB)]"), image, note, text("<console_output>done</console_output>")];
-  const canonical = [
-    { role: "user", content: [text("inspect")] },
-    { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "read", input: {} }] },
-    { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: result }] },
-  ];
-  const withReminder = structuredClone(canonical);
-  ((withReminder[2]!.content as Block[])[0]!.content as Block[]).push(text(`\n${account}`));
-  for (const wire of [structuredClone(canonical), withReminder]) {
-    const rewritten = rewrite(wire, framesFor(canonical));
-    assert.deepEqual(withoutMarkers(rewritten), canonical);
-    const content = (rewritten[2]?.content as Block[])[0]?.content as Block[];
-    assert.equal(content.filter((block) => block.text === note.text).length, 1);
-  }
-});
-
 test("keeps replaying a long session after Claude Code removes its oldest images", () => {
   // Claude Code caps the images in one request. Past the cap it removes the
   // oldest ones itself, so the request no longer holds every image Pi sent.
@@ -361,6 +399,25 @@ test("keeps replaying a long session after Claude Code removes its oldest images
   assert.deepEqual(rewritten[4]?.content, [
     { type: "tool_result", tool_use_id: "t2", content: [text("new screenshot"), image("new")] },
   ]);
+});
+
+test("keeps Pi's own image scale note exactly once in a tool result", () => {
+  const image = { type: "image", source: { type: "base64", media_type: "image/jpeg", data: "resized" } };
+  const note = text("[Image: original 2400x1784, displayed at 2000x1487. Multiply coordinates by 1.20 to map to original image.]");
+  const result = [text("Script completed\nOutput:\n"), text("[Image saved to /tmp/shot.jpg (image/jpeg, 57.1KB)]"), image, note, text("<console_output>done</console_output>")];
+  const canonical = [
+    { role: "user", content: [text("inspect")] },
+    { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "read", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: result }] },
+  ];
+  const withReminder = structuredClone(canonical);
+  ((withReminder[2]!.content as Block[])[0]!.content as Block[]).push(text(`\n${account}`));
+  for (const wire of [structuredClone(canonical), withReminder]) {
+    const rewritten = rewrite(wire, framesFor(canonical));
+    assert.deepEqual(withoutMarkers(rewritten), canonical);
+    const content = (rewritten[2]?.content as Block[])[0]?.content as Block[];
+    assert.equal(content.filter((block) => block.text === note.text).length, 1);
+  }
 });
 
 test("keeps user-authored reminder-like text and ordinary output unchanged", () => {
@@ -531,6 +588,32 @@ test("keeps one breakpoint in a pre-marked multi-block final message (issue #10)
   assert.deepEqual((rewritten.messages[3].content as Array<Record<string, unknown>>).at(-1)?.cache_control, marker);
 });
 
+test("trims an over-limit request without spending the tool-schema breakpoint", () => {
+  // Claude Code marks its own system blocks, so tools + system + two message
+  // boundaries can arrive with five markers. The one to drop is the older
+  // system block, not the tool schemas whose miss invalidates everything after.
+  const marker = { type: "ephemeral", ttl: "1h" };
+  const body = {
+    tools: [{ name: "mcp__pi__bash", input_schema: { type: "object" }, cache_control: marker }],
+    system: [
+      { type: "text", text: "identity", cache_control: marker },
+      { type: "text", text: "prompt", cache_control: marker },
+    ],
+    messages: [
+      { role: "user", content: [{ type: "text", text: "first", cache_control: marker }] },
+      { role: "assistant", content: [{ type: "text", text: "answer" }] },
+      { role: "user", content: [{ type: "text", text: "second", cache_control: marker }] },
+    ],
+  };
+  const rewritten = JSON.parse(
+    rewriteInitialRequest(Buffer.from(JSON.stringify(body)), framesFor(body.messages), undefined, undefined).toString("utf8"),
+  ) as typeof body;
+  assert.deepEqual(rewritten.tools[0]?.cache_control, marker);
+  assert.equal(rewritten.system[0]?.cache_control, undefined);
+  assert.deepEqual(rewritten.system[1]?.cache_control, marker);
+  assert.deepEqual((rewritten.messages[2]?.content as Block[])[0]?.cache_control, marker);
+});
+
 test("keeps four breakpoints when a system update follows Claude Code's marked user message", () => {
   // Seen live 2026-11-07: Pi's mid-session "Updated system prompt section" arrives as a
   // trailing system message after the newest user message, which Claude Code had
@@ -625,6 +708,7 @@ import readline from "node:readline";
 import {appendFileSync, readFileSync} from "node:fs";
 if ("ANTHROPIC_API_KEY" in process.env) throw new Error("API key leaked to Claude child");
 if (process.argv.includes("auth") && process.argv.includes("status")) {
+  if (process.env.AUTH_LOG) appendFileSync(process.env.AUTH_LOG, "status\\n");
   console.log(JSON.stringify({loggedIn: true, authMethod: "claude.ai", subscriptionType: "test"}));
   process.exit(0);
 }
@@ -635,11 +719,25 @@ if (process.argv.includes("--system-prompt-file")) {
 }
 if (process.cwd() !== process.env.EXPECTED_CWD) throw new Error(\`wrong cwd: \${process.cwd()}\`);
 if (process.env.CLAUDE_CODE_ENTRYPOINT !== "pi-agent") throw new Error(\`wrong entrypoint: \${process.env.CLAUDE_CODE_ENTRYPOINT}\`);
+if (process.env.ENABLE_CLAUDEAI_MCP_SERVERS !== "0") throw new Error("claude.ai MCP servers enabled");
+if (process.env.CLAUDE_CODE_ELEGANT_MEADOW !== "0") throw new Error("Claude Code request logging enabled");
+if (process.env.CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH !== "16384") throw new Error("MCP description limit not raised");
+if (process.env.EXPECT_PARENT_MARKERS_CLEAN === "1") {
+  for (const name of ["CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_ENV_FILE", "CLAUDE_CODE_SSE_PORT", "CLAUDE_CODE_MESSAGING_TOKEN"]) {
+    if (name in process.env) throw new Error(\`parent Claude Code marker leaked: \${name}\`);
+  }
+}
 if (process.env.CLAUDE_CODE_DISABLE_FILE_MENTIONS !== "1") throw new Error("file mentions enabled");
+if (process.env.CLAUDE_CODE_DISABLE_ATTACHMENTS !== "1") throw new Error("attachments enabled");
+if (process.env.CLAUDE_CODE_SILENT_TURN_REMINDER !== "off") throw new Error("silent turn reminder enabled");
 if (process.env.PROCESS_LOG) appendFileSync(process.env.PROCESS_LOG, \`\${process.pid}\\n\`);
 const systemIndex = process.argv.indexOf("--system-prompt-file");
 if (systemIndex >= 0 && readFileSync(process.argv[systemIndex + 1], "utf8") !== process.env.EXPECTED_SYSTEM_PROMPT) {
   throw new Error("wrong system prompt");
+}
+if (process.env.BLOCKED_INPUT_READY) {
+  appendFileSync(process.env.BLOCKED_INPUT_READY, "ready");
+  await new Promise(() => setInterval(() => {}, 1000));
 }
 const input = readline.createInterface({input: process.stdin, crlfDelay: Infinity});
 let queryCount = 0;
@@ -670,6 +768,9 @@ for await (const line of input) {
   }
   if (frame.type !== "user") continue;
   queryCount += 1;
+  if (frame.message?.content?.some?.(block => block.type === "text" && block.text === "oversized-stdout")) {
+    console.log(JSON.stringify({type: "system", detail: "x".repeat(32 * 1024 * 1024)}));
+  }
   const requestedTool = frame.message?.content?.some?.(block => block.type === "text" && block.text === "call-tool");
   const text = queryCount === 1 ? "ok" : \`ok\${queryCount}\`;
   const id = queryCount === 1 ? "m_fake" : \`m_fake_\${queryCount}\`;
@@ -702,6 +803,7 @@ for await (const line of input) {
   if (process.env.STALE_RESULT === "foreign") console.log(JSON.stringify({...strayResult, user_message_uuids: ["other"]}));
   if (process.env.STALE_RESULT === "bare") console.log(JSON.stringify(strayResult));
 }
+if (process.env.EXIT_LOG) appendFileSync(process.env.EXIT_LOG, "eof");
 `,
     "utf8",
   );
@@ -715,17 +817,37 @@ for await (const line of input) {
 
   const events: string[] = [];
   const originalApiKey = process.env.ANTHROPIC_API_KEY;
+  const originalAuthLog = process.env.AUTH_LOG;
+  const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const parentMarkers = {
+    CLAUDECODE: "1",
+    CLAUDE_CODE_SESSION_ID: "outer-session",
+    CLAUDE_ENV_FILE: join(root, "outer-env.sh"),
+    CLAUDE_CODE_SSE_PORT: "12345",
+    CLAUDE_CODE_MESSAGING_TOKEN: "outer-token",
+  } as const;
+  const originalParentMarkers: Record<string, string | undefined> = {};
+  for (const name of Object.keys(parentMarkers)) originalParentMarkers[name] = process.env[name];
+  const authLog = join(root, "auth.log");
+  const exitLog = join(root, "exit.log");
   try {
     process.env.ANTHROPIC_API_KEY = "pi-test-dummy";
+    for (const [name, value] of Object.entries(parentMarkers)) process.env[name] = value;
+    // Keep the saved login status out of the real agent directory.
+    process.env.PI_CODING_AGENT_DIR = join(root, "agent");
     const provider = createClaudeCodeProvider();
-    const authCheck = await provider.auth.apiKey?.check?.({
+    process.env.AUTH_LOG = authLog;
+    const check = () => provider.auth.apiKey?.check?.({
       ctx: {
         env: async (name) => (name === "PI_CLAUDE_CODE_COMMAND" ? executable : undefined),
         fileExists: async () => false,
       },
       signal: new AbortController().signal,
     });
-    assert.equal(authCheck?.type, "oauth");
+    const authChecks = await Promise.all(Array.from({ length: 12 }, check));
+    assert.deepEqual(authChecks.map((auth) => auth?.type), Array(12).fill("oauth"));
+    assert.equal((await check())?.type, "oauth");
+    assert.equal(await readFile(authLog, "utf8"), "status\n");
     assert.equal(provider.auth.oauth?.isSubscription, true);
     await assert.rejects(
       provider.auth.oauth!.login({
@@ -765,7 +887,9 @@ for await (const line of input) {
       env: {
         PI_CLAUDE_CODE_COMMAND: executable,
         EXPECTED_CWD: workingRoot,
+        EXIT_LOG: exitLog,
         EXPECTED_SYSTEM_PROMPT: "system",
+        EXPECT_PARENT_MARKERS_CLEAN: "1",
       },
       timeoutMs: 5_000,
       onEvent: (event) => events.push(event.type),
@@ -775,8 +899,19 @@ for await (const line of input) {
     assert.equal(result.usage.input_tokens, 3);
     assert.equal(result.relay.upstreamRequests, 0);
     assert.equal(events.at(-1), "message_stop");
+    // The worker is discarded in the background so the reply isn't held while
+    // Claude Code flushes telemetry and exits.
+    let exitText = "";
+    for (let attempt = 0; attempt < 100; attempt++) {
+      exitText = await readFile(exitLog, "utf8").catch(() => "");
+      if (exitText === "eof") break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal(exitText, "eof");
 
     const processLog = join(root, "processes.log");
+    const spawnCount = async () =>
+      (await readFile(processLog, "utf8")).trim().split("\n").filter(Boolean).length;
     const common = {
       model: "sonnet",
       cwd: workingRoot,
@@ -838,8 +973,9 @@ for await (const line of input) {
     assert.equal((await readFile(processLog, "utf8")).trim().split("\n").length, 4);
 
     // A tool call makes Claude's hidden history diverge because its inert MCP
-    // server has already returned a denial. Never retain that process; replay
-    // the real Pi tool result in a fresh process on the next request.
+    // server has already returned a denial. The tainted worker is discarded and
+    // a clean replacement is pre-warmed in the background while Pi runs the tool,
+    // so the follow-up tool_result turn reuses that fresh pre-replayed process.
     const toolCommon = {
       ...common,
       manifest: [
@@ -865,7 +1001,8 @@ for await (const line of input) {
       frames: [{ type: "user", message: { role: "user", content: [{ type: "text", text: "call-tool" }] } }],
     });
     assert.equal(toolCall.message.stop_reason, "tool_use");
-    assert.equal(cachedClaudeProcessCount(), 1);
+    // Tainted worker discarded; replacement pre-warmed within the two-worker cap.
+    assert.equal(cachedClaudeProcessCount(), 2);
     const afterTool = await runClaudeRequest({
       ...toolCommon,
       sessionId: "tool-session",
@@ -887,6 +1024,69 @@ for await (const line of input) {
     });
     assert.equal(afterTool.message.id, "m_fake");
     assert.equal((await readFile(processLog, "utf8")).trim().split("\n").length, 6);
+
+    // Also cover the case where pre-warming finishes before the tool returns.
+    const settledToolCall = await runClaudeRequest({
+      ...toolCommon,
+      sessionId: "tool-settled-session",
+      frames: [{ type: "user", message: { role: "user", content: [{ type: "text", text: "call-tool" }] } }],
+    });
+    assert.equal(settledToolCall.message.stop_reason, "tool_use");
+    // Wait for the pre-warm worker's spawn to show up before taking the baseline.
+    let countBeforeSettledFollowup = await spawnCount();
+    for (let attempt = 0; attempt < 80 && countBeforeSettledFollowup < 8; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      countBeforeSettledFollowup = await spawnCount();
+    }
+    assert.ok(countBeforeSettledFollowup >= 8, `expected pre-warmed spawn, got ${countBeforeSettledFollowup}`);
+    const afterSettledTool = await runClaudeRequest({
+      ...toolCommon,
+      sessionId: "tool-settled-session",
+      frames: [
+        {
+          type: "user",
+          message: { role: "user", content: [{ type: "text", text: "call-tool" }] },
+          shouldQuery: false,
+        },
+        { type: "assistant", message: { role: "assistant", content: settledToolCall.message.content } },
+        {
+          type: "user",
+          message: {
+            role: "user",
+            content: [{ type: "tool_result", tool_use_id: "tool_fake", content: "echoed" }],
+          },
+        },
+      ],
+    });
+    assert.equal(afterSettledTool.message.id, "m_fake");
+    // No extra spawn: the pre-warmed worker already moved into processCache and was reused.
+    assert.equal((await readFile(processLog, "utf8")).trim().split("\n").length, countBeforeSettledFollowup);
+
+    // If the session branches instead of sending the expected tool result, the
+    // pre-warmed worker is discarded cleanly and replaced by a fresh process.
+    const secondToolCall = await runClaudeRequest({
+      ...toolCommon,
+      sessionId: "tool-branch-session",
+      frames: [{ type: "user", message: { role: "user", content: [{ type: "text", text: "call-tool" }] } }],
+    });
+    assert.equal(secondToolCall.message.stop_reason, "tool_use");
+    assert.equal(cachedClaudeProcessCount(), 2);
+    const branchedAfterTool = await runClaudeRequest({
+      ...toolCommon,
+      sessionId: "tool-branch-session",
+      frames: [{ type: "user", message: { role: "user", content: [{ type: "text", text: "different-branch" }] } }],
+    });
+    assert.equal(branchedAfterTool.message.id, "m_fake");
+    // An aborted pre-warm worker may still be finishing its spawn/close in the
+    // background; wait for the spawn log to settle before taking the baseline.
+    let countAfterToolBranch = await spawnCount();
+    for (let attempt = 0; attempt < 40; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      const next = await spawnCount();
+      if (next === countAfterToolBranch) break;
+      countAfterToolBranch = next;
+    }
+    assert.ok(countAfterToolBranch >= countBeforeSettledFollowup + 2);
     assert.equal(explicitEnv.ANTHROPIC_API_KEY === "pi-test-explicit-dummy", true);
     assert.equal(common.env.ANTHROPIC_API_KEY === "pi-test-explicit-dummy", true);
     assert.equal(process.env.ANTHROPIC_API_KEY === "pi-test-dummy", true);
@@ -906,13 +1106,78 @@ for await (const line of input) {
     };
     const foreign = await warmTurns("foreign-session", { STALE_RESULT: "foreign" });
     assert.equal(foreign.message.id, "m_fake_2");
-    assert.equal((await readFile(processLog, "utf8")).trim().split("\n").length, 7);
+    assert.equal((await readFile(processLog, "utf8")).trim().split("\n").length, countAfterToolBranch + 1);
 
     // A stray result without a uuid fails the warm turn before any output, so
     // it is replayed once on a fresh process.
     const bare = await warmTurns("bare-session", { STALE_RESULT: "bare" });
     assert.equal(bare.message.id, "m_fake");
-    assert.equal((await readFile(processLog, "utf8")).trim().split("\n").length, 9);
+    assert.equal((await readFile(processLog, "utf8")).trim().split("\n").length, countAfterToolBranch + 3);
+
+    // A replay frame larger than the pipe buffer can block before the worker
+    // reads stdin. Cancellation must release the writer and allow a fresh turn.
+    const ready = join(root, "blocked-input-ready");
+    const controller = new AbortController();
+    const reason = new Error("cancel during blocked replay write");
+    const pending = runClaudeRequest({
+      ...common,
+      env: { ...common.env, BLOCKED_INPUT_READY: ready },
+      signal: controller.signal,
+      sessionId: "blocked-session",
+      frames: [userFrame("x".repeat(2 * 1024 * 1024))],
+    });
+    const rejected = assert.rejects(pending, (error) => error === reason);
+    // Attach before awaiting the worker's readiness marker; an unexpected early
+    // rejection must not become an unhandled rejection while polling.
+    void rejected.catch(() => {});
+    try {
+      const deadline = performance.now() + 3000;
+      while (!(await readFile(ready, "utf8").catch(() => undefined))) {
+        assert.ok(performance.now() < deadline, "worker never reached the blocked stdin fixture");
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    } finally {
+      controller.abort(reason);
+      await rejected;
+    }
+    const restarted = await runClaudeRequest({ ...common, sessionId: "blocked-session", frames: [userFrame("next")] });
+    assert.equal(restarted.message.id, "m_fake");
+
+    // Pi's uncached summary has no session ID. It must not enter the warm
+    // transcript or displace its worker while the session is idle.
+    const summary = await runClaudeRequest({ ...common, frames: [userFrame("isolated summary")] });
+    assert.equal(summary.message.id, "m_fake");
+    const resumed = await runClaudeRequest({
+      ...common,
+      sessionId: "blocked-session",
+      frames: [
+        { ...userFrame("next"), shouldQuery: false },
+        { type: "assistant", message: { role: "assistant", content: restarted.message.content } },
+        userFrame("resume"),
+      ],
+    });
+    assert.equal(resumed.message.id, "m_fake_2");
+
+    // A framing failure is not stale history: do not replay it on a second
+    // worker. The next request in the same session must still be usable.
+    await closeClaudeProcesses();
+    const overflow = { ...common, sessionId: "overflow-session" };
+    const prime = await runClaudeRequest({ ...overflow, frames: [userFrame("prime")] });
+    const beforeOverflow = await readFile(processLog, "utf8");
+    const overflowPid = Number(beforeOverflow.trim().split("\n").at(-1));
+    await assert.rejects(runClaudeRequest({
+      ...overflow,
+      frames: [
+        { ...userFrame("prime"), shouldQuery: false },
+        { type: "assistant", message: { role: "assistant", content: prime.message.content } },
+        userFrame("oversized-stdout"),
+      ],
+    }), /Agent frame exceeds 33554432 bytes/);
+    assert.equal(await readFile(processLog, "utf8"), beforeOverflow, "overflow must not trigger a replay");
+    assert.equal(cachedClaudeProcessCount(), 0);
+    assert.throws(() => process.kill(overflowPid, 0), { code: "ESRCH" });
+    const recovered = await runClaudeRequest({ ...overflow, frames: [userFrame("after overflow")] });
+    assert.equal(recovered.message.id, "m_fake");
 
     // A native error assistant reports its text, not an incomplete response.
     await assert.rejects(
@@ -922,6 +1187,15 @@ for await (const line of input) {
   } finally {
     if (originalApiKey === undefined) delete process.env.ANTHROPIC_API_KEY;
     else process.env.ANTHROPIC_API_KEY = originalApiKey;
+    if (originalAuthLog === undefined) delete process.env.AUTH_LOG;
+    else process.env.AUTH_LOG = originalAuthLog;
+    if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
+    for (const name of Object.keys(parentMarkers)) {
+      const value = originalParentMarkers[name];
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
     await closeClaudeProcesses();
     await rm(root, { recursive: true, force: true });
   }
@@ -972,6 +1246,11 @@ for await (const line of input) {
         body: JSON.stringify({messages: [frame.message]}),
       });
       await response.text();
+      const status = response.headers.get("anthropic-ratelimit-unified-status");
+      const resetsAt = Number(response.headers.get("anthropic-ratelimit-unified-reset"));
+      if (status && !response.headers.get("x-test-no-native-limit-event")) {
+        console.log(JSON.stringify({type: "rate_limit_event", rate_limit_info: {status, resetsAt}}));
+      }
     } catch {}
   }
   console.log(JSON.stringify({type: "result", subtype: "error_during_execution", is_error: true}));
@@ -1055,6 +1334,771 @@ test("reports upstream 5xx as retryable and keeps 4xx non-retryable", async () =
   });
   assert.match(invalid.message, /Incomplete Claude Code upstream response \(status 400.*upstream said: bad request/);
   assert.equal(invalid.retryable, false);
+});
+
+test("accepts a string first prompt and keeps the original image note in a tool result", () => {
+  const user = { role: "user", content: [text("/path/to/image.png")] };
+  const image = { type: "image", source: { type: "base64", media_type: "image/png", data: "AAAA" } };
+  const scaled = { ...image, source: { ...image.source, data: "BBBB" } };
+  const note = text("[Image: original 728x2490, displayed at 585x2000. Multiply coordinates by 1.24 to map to original image.]");
+  const call = { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "read", input: {} }] };
+  const result = (blocks: unknown[]) => ({ role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: blocks }] });
+  assert.deepEqual(
+    rewrite([{ ...user, content: "/path/to/image.png" }, call, result([scaled, note, text(memory)])],
+      framesFor([user, call, result([image, note])])),
+    [user, call, result([scaled, note])],
+  );
+});
+
+test("normalizes moving native dates without losing a date change or a Pi system update", () => {
+  const initialDate = "Today's date is 2026-12-07.";
+  const currentDate = "Today's date is 2026-12-08.";
+  const nativeDate = (content: string) => ({ role: "system", content });
+  const user = { role: "user", content: [text("go")] };
+  const next = { role: "user", content: [text("next")] };
+  const assistant = { role: "assistant", content: [text("done")] };
+  const snapshot = [{ ...nativeDate(`environment\n${initialDate}`), output_config: { effort: "low" } }];
+  const frames = framesFor([user, assistant, next]);
+  const cold = rewrite([user, nativeDate(initialDate), assistant, next, nativeDate(currentDate)], frames, snapshot);
+  const warm = rewrite([user, nativeDate(initialDate), assistant, nativeDate(currentDate), next], frames, snapshot);
+  assert.deepEqual(cold, warm);
+  assert.equal(cold[1]!.content, `environment\n${initialDate}`);
+  assert.ok(!("output_config" in cold[1]!));
+  assert.deepEqual(cold.at(-1), nativeDate(currentDate));
+  const injected = rewrite([user, nativeDate(initialDate), assistant, nativeDate(initialDate), next], frames, snapshot,
+    [{ beforeAssistant: null, content: [text(currentDate)] }]);
+  assert.deepEqual(withoutMarkers(injected.at(-1)), { role: "system", content: [text(currentDate)] });
+});
+
+test("keeps at most four breakpoints in prompt order without altering tool arguments", () => {
+  const marker = { type: "ephemeral" };
+  const marked = (label: string) => ({ ...text(label), cache_control: marker });
+  const messages = [
+    { role: "user", content: [marked("first")] },
+    { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "read", input: { cache_control: 42 } }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "ok", cache_control: marker }] },
+    { role: "system", content: [marked("final")] },
+  ];
+  const tools = [{ name: "read", cache_control: marker }];
+  const system = [marked("identity"), marked("prompt")];
+  const result = JSON.parse(rewriteInitialRequest(Buffer.from(JSON.stringify({ messages, tools, system })), framesFor(messages), undefined).toString());
+  // Six markers arrive; the two dropped are the oldest message boundary and
+  // Claude Code's older system block. The tool schemas and the newest system
+  // block stay, as does the last turn.
+  assert.deepEqual(result.tools[0].cache_control, marker);
+  assert.equal(result.system[0].cache_control, undefined);
+  assert.deepEqual(result.system[1].cache_control, marker);
+  assert.equal(result.messages[0].content[0].cache_control, undefined);
+  assert.equal(result.messages[1].content[0].input.cache_control, 42);
+  assert.deepEqual(result.messages[2].content[0].cache_control, marker);
+  assert.deepEqual(result.messages[3].content[0].cache_control, marker);
+});
+
+test("classifies transient SSE errors even with HTTP 200", async () => {
+  for (const [type, retryable] of [["api_error", true], ["overloaded_error", true], ["invalid_request_error", false]] as const) {
+    const result = await failingUpstreamTurn(async (request, response) => {
+      for await (const _chunk of request);
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      response.end(`event: error\ndata: ${JSON.stringify({ type: "error", error: { type, message: "error detail" } })}\n\n`);
+    });
+    assert.match(result.message, new RegExp(retryable ? "upstream server error" : "Incomplete Claude Code upstream response"));
+    assert.equal(result.retryable, retryable);
+  }
+});
+
+test("keeps image-only replay boundaries and does not steal media notes across text", () => {
+  const image = (data: string): Block => ({ type: "image", source: { type: "base64", media_type: "image/png", data } });
+  const removed = text("[media removed: request limit.]");
+  const first = { role: "user", content: [image("old")] };
+  const call = { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "read", input: {} }] };
+  const result = (content: Block[]) => ({ role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content }] });
+  const canonical = [first, call, result([image("old1"), text("between"), image("old2"), image("new")])];
+  const wire = [{ ...first, content: [text(memory)] }, call, result([text("between"), removed, image("scaled")])];
+  const rewritten = rewrite(wire, framesFor(canonical));
+  assert.deepEqual(rewritten[0]?.content, [text("[Image removed to fit the request's media limit.]")]);
+  assert.deepEqual(rewritten[2], result([text("between"), removed, image("scaled")]));
+  assert.throws(
+    () => rewrite([wire[0]!, call, result([image("old1"), text("between"), removed])], framesFor(canonical)),
+    /lost images outside the oldest-first order/,
+  );
+});
+
+test("reports a future plan-limit reset only on HTTP 429", async () => {
+  const now = Math.floor(Date.now() / 1000);
+  for (const [status, limit, reset, expectsWait] of [
+    [429, "rejected", now + 7200, true],
+    [429, "rejected", (now + 7200) * 1000, false],
+    [429, "rejected", now - 60, false],
+    [429, "allowed_warning", now + 7200, false],
+    [400, "rejected", now + 7200, false],
+  ] as const) {
+    const result = await failingUpstreamTurn(async (request, response) => {
+      for await (const _chunk of request);
+      response.writeHead(status, {
+        "content-type": "application/json",
+        "anthropic-ratelimit-unified-status": limit,
+        "anthropic-ratelimit-unified-reset": String(reset),
+        "x-test-no-native-limit-event": "1",
+      }).end(JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "limit detail" } }));
+    });
+    assert.match(result.message, new RegExp(`status ${status}.*limit detail`));
+    const wait = result.message.match(/, retry after (\d+)s\)$/);
+    if (expectsWait) assert.ok(Number(wait?.[1]) > 7100 && Number(wait?.[1]) <= 7200, result.message);
+    else assert.equal(wait, null, result.message);
+  }
+});
+
+test("routes the relay to PI_CLAUDE_CODE_UPSTREAM_URL and forwards Pi metadata headers", async () => {
+  const seen: Array<{ url: string; headers: http.IncomingHttpHeaders }> = [];
+  const server = http.createServer(async (request, response) => {
+    for await (const _chunk of request);
+    seen.push({ url: request.url ?? "", headers: request.headers });
+    response.writeHead(400, { "content-type": "application/json" });
+    response.end(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "stop here" } }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as { port: number }).port;
+
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-claude-code-upstream-env-")));
+  const executable = join(root, "fake-claude.mjs");
+  await writeFile(
+    executable,
+    `#!/usr/bin/env node
+import readline from "node:readline";
+if (process.argv.includes("auth") && process.argv.includes("status")) {
+  console.log(JSON.stringify({loggedIn: true, authMethod: "claude.ai", subscriptionType: "max"}));
+  process.exit(0);
+}
+const input = readline.createInterface({input: process.stdin, crlfDelay: Infinity});
+for await (const line of input) {
+  const frame = JSON.parse(line);
+  if (frame.type !== "user") continue;
+  try {
+    const response = await fetch(\`\${process.env.ANTHROPIC_BASE_URL}/v1/messages\`, {
+      method: "POST",
+      headers: {authorization: "Bearer claude-code-oauth"},
+      body: JSON.stringify({messages: [frame.message]}),
+    });
+    await response.text();
+  } catch {}
+  console.log(JSON.stringify({type: "result", subtype: "error_during_execution", is_error: true}));
+}
+`,
+    "utf8",
+  );
+  await chmod(executable, 0o755);
+  // Windows cannot spawn a .mjs file directly; run it through a .cmd shim there.
+  const command =
+    process.platform === "win32"
+      ? await writeFile(join(root, "fake-claude.cmd"), `@"${process.execPath}" "${executable}" %*\r\n`, "utf8").then(() =>
+          join(root, "fake-claude.cmd"),
+        )
+      : executable;
+
+  try {
+    await runClaudeRequest({
+      model: "sonnet",
+      cwd: root,
+      frames: [{ type: "user", message: { role: "user", content: [{ type: "text", text: "hi" }] } }],
+      systemPrompt: "system",
+      manifest: [],
+      extraBody: { tools: [] },
+      env: {
+        PI_CLAUDE_CODE_COMMAND: command,
+        PI_CLAUDE_CODE_UPSTREAM_URL: `http://127.0.0.1:${port}/bili/https://api.anthropic.com`,
+      },
+      headers: { "x-bili-plugin-conversation": "pi-session-1", authorization: "Bearer pi-must-not-win" },
+      timeoutMs: 5_000,
+    }).catch(() => undefined);
+
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0]!.url, "/bili/https://api.anthropic.com/v1/messages");
+    assert.equal(seen[0]!.headers["x-bili-plugin-conversation"], "pi-session-1");
+    assert.equal(seen[0]!.headers.authorization, "Bearer claude-code-oauth");
+  } finally {
+    closeClaudeProcesses();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("records one trace line per turn with the request shape and usage", async () => {
+  const upstreamBodies: string[] = [];
+  const upstream = http.createServer(async (request, response) => {
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    upstreamBodies.push(body);
+    response.writeHead(200, { "content-type": "text/event-stream", "request-id": "req_trace" });
+    const usage = { input_tokens: 9, output_tokens: 4, cache_read_input_tokens: 1200, cache_creation_input_tokens: 300 };
+    const events = [
+      { type: "message_start", message: { id: "m_trace", role: "assistant", content: [], usage } },
+      { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+      { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "traced" } },
+      { type: "content_block_stop", index: 0 },
+      { type: "message_delta", delta: { stop_reason: "end_turn" }, usage },
+      { type: "message_stop" },
+    ];
+    response.end(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""));
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  const port = (upstream.address() as { port: number }).port;
+
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-claude-code-trace-turn-")));
+  const traceDirectory = join(root, "trace");
+  const executable = join(root, "fake-claude.mjs");
+  await writeFile(
+    executable,
+    `#!/usr/bin/env node
+import readline from "node:readline";
+if (process.argv.includes("auth") && process.argv.includes("status")) {
+  console.log(JSON.stringify({loggedIn: true, authMethod: "claude.ai", subscriptionType: "max"}));
+  process.exit(0);
+}
+const input = readline.createInterface({input: process.stdin, crlfDelay: Infinity});
+for await (const line of input) {
+  const frame = JSON.parse(line);
+  if (frame.type !== "user") continue;
+  await fetch(process.env.ANTHROPIC_BASE_URL + "/v1/messages", {
+    method: "POST",
+    headers: {"content-type": "application/json"},
+    body: JSON.stringify({
+      model: "claude-sonnet-4-5-20250929",
+      max_tokens: 1024,
+      system: [{type: "text", text: "secret system prompt", cache_control: {type: "ephemeral"}}],
+      tools: [{name: "bash", description: "run", input_schema: {type: "object"}, cache_control: {type: "ephemeral"}}],
+      messages: [frame.message],
+    }),
+  }).then((response) => response.text());
+  console.log(JSON.stringify({type: "result", subtype: "success", is_error: false, usage: {input_tokens: 9, output_tokens: 4}}));
+}
+`,
+    "utf8",
+  );
+  await chmod(executable, 0o755);
+
+  try {
+    await runClaudeRequest({
+      model: "sonnet",
+      cwd: root,
+      frames: [{ type: "user", message: { role: "user", content: [{ type: "text", text: "hi" }] } }],
+      systemPrompt: "system",
+      manifest: [],
+      extraBody: { tools: [] },
+      env: { PI_CLAUDE_CODE_COMMAND: executable, PI_CLAUDE_CODE_TRACE_DIR: traceDirectory },
+      upstreamUrl: `http://127.0.0.1:${port}`,
+      timeoutMs: 5_000,
+    });
+
+    assert.equal(upstreamBodies.length, 1);
+    const trace = await requestTrace({ PI_CLAUDE_CODE_TRACE_DIR: traceDirectory });
+    assert.ok(trace);
+    await trace.flush();
+
+    // The directory also holds the digest key, so count the trace files only.
+    const files = (await readdir(traceDirectory)).filter((name) => name.endsWith(".jsonl"));
+    assert.equal(files.length, 1);
+    const text = await readFile(join(traceDirectory, files[0]!), "utf8");
+    const lines = text.trimEnd().split("\n");
+    assert.equal(lines.length, 1);
+
+    const entry = JSON.parse(lines[0]!);
+    assert.equal(entry.outcome, "ok");
+    assert.equal(entry.continuation, false);
+    assert.equal(entry.request.model, "claude-sonnet-4-5-20250929");
+    assert.ok(entry.request.cacheBreakpoints.includes("system[0]:ephemeral"));
+    assert.ok(entry.request.cacheBreakpoints.includes("tools[0]:bash:ephemeral"));
+    assert.equal(entry.forwarded.messages.length, 1);
+    assert.equal(entry.response.status, 200);
+    assert.equal(entry.response.requestId, "req_trace");
+    assert.equal(entry.response.complete, true);
+    assert.equal(entry.response.usage.input, 9);
+    assert.equal(entry.response.usage.cacheRead, 1200);
+    assert.equal(entry.response.usage.cacheWrite, 300);
+    assert.ok(!text.includes("secret system prompt"));
+  } finally {
+    closeClaudeProcesses();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+/** A worker that answers one turn and lingers after stdin EOF for three seconds. */
+async function writeLingeringWorker(root: string): Promise<{ script: string; processLog: string }> {
+  const script = join(root, "slow-exit.mjs");
+  await writeFile(
+    script,
+    `#!/usr/bin/env node
+import { appendFileSync } from "node:fs";
+import readline from "node:readline";
+if (process.argv.includes("auth") && process.argv.includes("status")) {
+  console.log(JSON.stringify({loggedIn: true, authMethod: "claude.ai", subscriptionType: "max"}));
+  process.exit(0);
+}
+// Logged only for a worker, so an auth-status child is not counted as a spawn.
+if (process.env.PROCESS_LOG) appendFileSync(process.env.PROCESS_LOG, process.pid + "\\n");
+const input = readline.createInterface({input: process.stdin, crlfDelay: Infinity});
+for await (const line of input) {
+  const frame = JSON.parse(line);
+  if (frame.shouldQuery === false) {
+    console.log(JSON.stringify({type: "result", num_turns: 0}));
+    continue;
+  }
+  if (frame.type !== "user") continue;
+  const usage = {input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0};
+  console.log(JSON.stringify({type: "stream_event", event: {type: "message_stop"}}));
+  console.log(JSON.stringify({type: "assistant", message: {id: "m_slow", role: "assistant", content: [{type: "text", text: "ok"}], stop_reason: "end_turn", usage}}));
+  console.log(JSON.stringify({type: "result", subtype: "success", is_error: false, usage}));
+}
+// Stay alive after stdin EOF, so a close that waits for this process is visible.
+await new Promise((resolve) => setTimeout(resolve, 1500));
+`,
+    "utf8",
+  );
+  await chmod(script, 0o755);
+  return { script, processLog: join(root, "processes.log") };
+}
+
+test("a turn does not wait for an evicted worker to shut down", async () => {
+  // Eviction used to close the victim while holding the manager lock that a
+  // spawn also needs, so one session's reply waited on another session's
+  // shutdown (stdin EOF, then a SIGTERM grace period).
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-claude-code-evict-")));
+  const { script, processLog } = await writeLingeringWorker(root);
+
+  const turn = (sessionId: string) =>
+    runClaudeRequest({
+      sessionId,
+      model: "sonnet",
+      cwd: root,
+      frames: [{ type: "user", message: { role: "user", content: [{ type: "text", text: sessionId }] } }],
+      systemPrompt: "system",
+      manifest: [],
+      extraBody: { tools: [] },
+      env: { PI_CLAUDE_CODE_COMMAND: script, PROCESS_LOG: processLog },
+      timeoutMs: 5_000,
+    });
+
+  const alive = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const spawned = async () =>
+    (await readFile(processLog, "utf8").catch(() => "")).trim().split("\n").filter(Boolean).map(Number);
+
+  try {
+    await turn("first-session");
+    await turn("second-session");
+    assert.equal(cachedClaudeProcessCount(), 2);
+    const before = await spawned();
+    assert.equal(before.length, 2);
+
+    // The cache is full, so this turn evicts the least-recently-used worker.
+    const startedAt = Date.now();
+    await turn("third-session");
+    const elapsed = Date.now() - startedAt;
+    assert.equal(cachedClaudeProcessCount(), 2);
+
+    const [evicted] = before;
+    assert.ok(alive(evicted!), `the turn returned after ${elapsed}ms, before the evicted worker exited`);
+
+    // The close was started, not dropped: the worker leaves shortly after.
+    let gone = false;
+    for (let attempt = 0; attempt < 150 && !gone; attempt += 1) {
+      gone = !alive(evicted!);
+      if (!gone) await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(gone, "the evicted worker still shuts down");
+  } finally {
+    await closeClaudeProcesses();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a dead cached worker is dropped instead of evicting a live one", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-claude-code-dead-")));
+  const { script, processLog } = await writeLingeringWorker(root);
+  const turn = (sessionId: string) =>
+    runClaudeRequest({
+      sessionId,
+      model: "sonnet",
+      cwd: root,
+      frames: [{ type: "user", message: { role: "user", content: [{ type: "text", text: sessionId }] } }],
+      systemPrompt: "system",
+      manifest: [],
+      extraBody: { tools: [] },
+      env: { PI_CLAUDE_CODE_COMMAND: script, PROCESS_LOG: processLog },
+      timeoutMs: 5_000,
+    });
+  const alive = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const relays = () => process.getActiveResourcesInfo().filter((kind) => kind === "TCPServerWrap").length;
+  const relaysBefore = relays();
+
+  try {
+    await turn("older-session");
+    await turn("newer-session");
+    assert.equal(cachedClaudeProcessCount(), 2);
+    const [older, newer] = (await readFile(processLog, "utf8")).trim().split("\n").map(Number);
+
+    // Claude Code can exit between turns. The newer entry is now a corpse whose
+    // `lastUsed` is the most recent, which is exactly what lures an eviction.
+    process.kill(newer!, "SIGKILL");
+    for (let attempt = 0; attempt < 100 && alive(newer!); attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal(alive(newer!), false);
+
+    await turn("third-session");
+    assert.equal(cachedClaudeProcessCount(), 2);
+    assert.ok(alive(older!), "the live worker of another session was not evicted for a corpse");
+
+    // A worker whose child died still owns a listening relay. Leaving that
+    // server open keeps Pi's process alive after the session ends.
+    await closeClaudeProcesses();
+    assert.equal(relays(), relaysBefore, "no relay server outlived its worker");
+  } finally {
+    await closeClaudeProcesses();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("reports the worker's own exit instead of killing it to learn the exit", async () => {
+  // Diagnostics used to call stop(), which ends stdin and then SIGTERMs. A worker
+  // that closes stdout and exits a moment later was killed by the very code that
+  // reported the failure, so the message named the signal and dropped both the
+  // exit code and the stderr tail that held the reason.
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-claude-code-exit-")));
+  const script = join(root, "late-exit.mjs");
+  await writeFile(
+    script,
+    `#!/usr/bin/env node
+import readline from "node:readline";
+if (process.argv.includes("auth") && process.argv.includes("status")) {
+  console.log(JSON.stringify({loggedIn: true, authMethod: "claude.ai", subscriptionType: "max"}));
+  process.exit(0);
+}
+// A closing stdout is not an exit: this worker needs a moment to shut down, and
+// ignores stdin EOF so its exit belongs to itself.
+process.stdin.on("end", () => {});
+const input = readline.createInterface({input: process.stdin, crlfDelay: Infinity});
+input.once("line", () => {
+  process.stderr.write("cleanup failed: session socket\\n");
+  process.stdout.end();
+  setTimeout(() => process.exit(3), 1200);
+});
+`,
+    "utf8",
+  );
+  await chmod(script, 0o755);
+  try {
+    const error = await runClaudeRequest({
+      sessionId: "exit-report",
+      model: "sonnet",
+      cwd: root,
+      frames: [{ type: "user", message: { role: "user", content: [{ type: "text", text: "go" }] } }],
+      systemPrompt: "system",
+      manifest: [],
+      extraBody: { tools: [] },
+      env: { PI_CLAUDE_CODE_COMMAND: script },
+      timeoutMs: 10_000,
+    }).then(() => undefined, (cause: Error) => cause);
+    assert.ok(error, "the turn fails when stdout ends without a response");
+    assert.match(error.message, /Claude Code exited before completing its response/u);
+    assert.match(error.message, /exit 3/u, "the message reports the worker's own exit code");
+    assert.match(error.message, /cleanup failed: session socket/u, "and the stderr tail that explains it");
+    assert.doesNotMatch(error.message, /SIGTERM|killed by/u, "the diagnostic must not kill the worker it is diagnosing");
+  } finally {
+    await closeClaudeProcesses();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+/** A worker whose auth probe can be made slow per request, so a spawn is visibly long. */
+async function writeSlowProbeWorker(root: string): Promise<{ script: string; probeLog: string }> {
+  const script = join(root, "slow-probe.mjs");
+  await writeFile(
+    script,
+    `#!/usr/bin/env node
+import { appendFileSync } from "node:fs";
+import readline from "node:readline";
+if (process.argv.includes("auth") && process.argv.includes("status")) {
+  if (process.env.PROBE_LOG) appendFileSync(process.env.PROBE_LOG, "probe\\n");
+  const delay = Number(process.env.AUTH_DELAY_MS || 0);
+  if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+  console.log(JSON.stringify({loggedIn: true, authMethod: "claude.ai", subscriptionType: "max"}));
+  process.exit(0);
+}
+// Logged only for a worker, so an auth-status child is not counted as a spawn.
+if (process.env.PROCESS_LOG) appendFileSync(process.env.PROCESS_LOG, process.pid + "\\n");
+const input = readline.createInterface({input: process.stdin, crlfDelay: Infinity});
+for await (const line of input) {
+  const frame = JSON.parse(line);
+  if (frame.shouldQuery === false) {
+    console.log(JSON.stringify({type: "result", num_turns: 0}));
+    continue;
+  }
+  if (frame.type !== "user") continue;
+  const usage = {input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0};
+  console.log(JSON.stringify({type: "stream_event", event: {type: "message_stop"}}));
+  console.log(JSON.stringify({type: "assistant", message: {id: "m_probe", role: "assistant", content: [{type: "text", text: "ok"}], stop_reason: "end_turn", usage}}));
+  console.log(JSON.stringify({type: "result", subtype: "success", is_error: false, usage}));
+}
+`,
+    "utf8",
+  );
+  await chmod(script, 0o755);
+  return { script, probeLog: join(root, "probes.log") };
+}
+
+test("a turn does not wait for another session's worker to boot", async () => {
+  // Spawning used to run inside the manager lock, so a second session's turn
+  // waited for the first session's auth probe, relay bind, and process start.
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-claude-code-boot-")));
+  const { script, probeLog } = await writeSlowProbeWorker(root);
+
+  const turn = (sessionId: string, extra: Record<string, string> = {}) =>
+    runClaudeRequest({
+      sessionId,
+      model: "sonnet",
+      cwd: root,
+      frames: [{ type: "user", message: { role: "user", content: [{ type: "text", text: sessionId }] } }],
+      systemPrompt: "system",
+      manifest: [],
+      extraBody: { tools: [] },
+      env: { PI_CLAUDE_CODE_COMMAND: script, PROBE_LOG: probeLog, ...extra },
+      timeoutMs: 10_000,
+    });
+
+  const probes = async () => (await readFile(probeLog, "utf8").catch(() => "")).trim().split("\n").filter(Boolean).length;
+
+  let booting = true;
+  const slowStarted = Date.now();
+  const slow = turn("slow-session", { AUTH_DELAY_MS: "3000" }).finally(() => (booting = false));
+
+  try {
+    // Wait until the slow session is inside its spawn, not merely queued.
+    for (let attempt = 0; attempt < 500 && (await probes()) === 0; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(await probes(), 1, "the slow session reached its auth probe");
+    assert.equal(pendingSpawnCount(), 1, "the booting session holds a reserved slot");
+
+    const quickStarted = Date.now();
+    await turn("quick-session");
+    const quickElapsed = Date.now() - quickStarted;
+
+    // The elapsed bound states the claim: under the old code this turn could
+    // not start its own spawn until the other session's three-second auth probe
+    // returned. The ordering check corroborates it, but on its own it is weaker —
+    // a blocked turn can also end just after the other turn does.
+    assert.ok(
+      quickElapsed < 2_000,
+      `the second session's turn took ${quickElapsed}ms; it waited for the first session to boot`,
+    );
+    assert.ok(booting, "the second turn finished while the first turn was still running");
+
+    const result = await slow;
+    assert.equal(result.message.content.at(0)?.type, "text");
+    assert.ok(Date.now() - slowStarted >= 3_000, "the slow probe actually delayed that spawn");
+    assert.equal(pendingSpawnCount(), 0, "the reservation is released when the worker registers");
+    assert.equal(cachedClaudeProcessCount(), 2, "a reserved slot is not a leaked slot");
+  } finally {
+    // A failed assertion above must not leave this turn's rejection unhandled.
+    await Promise.allSettled([slow]);
+    await closeClaudeProcesses();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a session closed while its worker boots does not cache that worker", async () => {
+  // A cold spawn runs outside the manager lock, so a close used to run entirely
+  // between the reservation and the registration, find nothing to close, and
+  // then let the worker be cached for a session whose cleanup had already run:
+  // a live child and its listening relay with no owner.
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-claude-code-close-boot-")));
+  const { script, probeLog } = await writeSlowProbeWorker(root);
+  const processLog = join(root, "processes.log");
+
+  const turn = runClaudeRequest({
+    sessionId: "closed-session",
+    model: "sonnet",
+    cwd: root,
+    frames: [{ type: "user", message: { role: "user", content: [{ type: "text", text: "hello" }] } }],
+    systemPrompt: "system",
+    manifest: [],
+    extraBody: { tools: [] },
+    env: { PI_CLAUDE_CODE_COMMAND: script, PROBE_LOG: probeLog, AUTH_DELAY_MS: "1200", PROCESS_LOG: processLog },
+    timeoutMs: 10_000,
+  });
+
+  const alive = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const spawned = async () =>
+    (await readFile(processLog, "utf8").catch(() => "")).trim().split("\n").filter(Boolean).map(Number);
+
+  try {
+    for (let attempt = 0; attempt < 500 && (await readFile(probeLog, "utf8").catch(() => "")) === ""; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(pendingSpawnCount(), 1, "the session is still booting when it closes");
+
+    // Close the session while the child is booting, as session cleanup can.
+    await closeClaudeProcesses("closed-session");
+    assert.equal(pendingSpawnCount(), 1, "a booting child keeps its reserved slot until it lands");
+
+    const result = await turn;
+    assert.equal(result.message.content.at(0)?.type, "text", "the in-flight turn still completes");
+    assert.equal(pendingSpawnCount(), 0, "the reservation is released at registration");
+    assert.equal(cachedClaudeProcessCount(), 0, "a worker is not cached for a session that closed");
+
+    const [child] = await spawned();
+    assert.ok(child, "the worker was spawned");
+    let gone = false;
+    for (let attempt = 0; attempt < 200 && !gone; attempt += 1) {
+      gone = !alive(child!);
+      if (!gone) await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(gone, "the worker that landed after the close is shut down, not left running");
+  } finally {
+    await closeClaudeProcesses();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("dead cached sessions are the ones without a live worker", () => {
+  const cache = new Map<string, { isAlive(): boolean }>([
+    ["dead", { isAlive: () => false }],
+    ["alive", { isAlive: () => true }],
+  ]);
+  assert.deepEqual(deadCachedSessions(cache), ["dead"]);
+  assert.deepEqual(deadCachedSessions(new Map()), []);
+});
+
+test("a warm worker that forgot Pi's history is retried on a fresh one", async () => {
+  // Claude Code 2.1.345 does not carry a conversation across stdin messages here:
+  // a follow-up on a warm worker arrives with only the newest user turn. The relay
+  // refuses to guess at that point, and nothing reached the upstream API, so the
+  // turn must replay on a fresh worker instead of failing in front of the user.
+  const upstreamBodies: string[] = [];
+  const upstream = http.createServer(async (request, response) => {
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    upstreamBodies.push(body);
+    response.writeHead(200, { "content-type": "text/event-stream", "request-id": "req_forget" });
+    const usage = { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
+    const events = [
+      { type: "message_start", message: { id: "m_forget", role: "assistant", content: [], usage } },
+      { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+      { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ok" } },
+      { type: "content_block_stop", index: 0 },
+      { type: "message_delta", delta: { stop_reason: "end_turn" }, usage },
+      { type: "message_stop" },
+    ];
+    response.end(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""));
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  const port = (upstream.address() as { port: number }).port;
+
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-claude-code-forget-")));
+  const processLog = join(root, "processes.log");
+  const executable = join(root, "forgetful-claude.mjs");
+  await writeFile(
+    executable,
+    `#!/usr/bin/env node
+import { appendFileSync } from "node:fs";
+import readline from "node:readline";
+if (process.argv.includes("auth") && process.argv.includes("status")) {
+  console.log(JSON.stringify({loggedIn: true, authMethod: "claude.ai", subscriptionType: "max"}));
+  process.exit(0);
+}
+if (process.env.PROCESS_LOG) appendFileSync(process.env.PROCESS_LOG, process.pid + "\\n");
+const seen = [];
+const input = readline.createInterface({input: process.stdin, crlfDelay: Infinity});
+for await (const line of input) {
+  const frame = JSON.parse(line);
+  if (frame.message) seen.push(frame.message);
+  if (frame.shouldQuery === false) {
+    console.log(JSON.stringify({type: "result", num_turns: 0}));
+    continue;
+  }
+  if (frame.type !== "user") continue;
+  // Only what this process was told: a warm worker here has no earlier turns.
+  const response = await fetch(process.env.ANTHROPIC_BASE_URL + "/v1/messages", {
+    method: "POST",
+    headers: {"content-type": "application/json"},
+    body: JSON.stringify({model: "claude-sonnet-4-5-20250929", max_tokens: 1024, messages: seen}),
+  });
+  await response.text();
+  // A queried turn ends this process's view: the next turn starts from what it is told again.
+  seen.length = 0;
+  // Claude Code reports a refused request as a failed turn instead of inventing content.
+  if (response.status !== 200) {
+    console.log(JSON.stringify({type: "result", subtype: "error_during_execution", is_error: true}));
+    continue;
+  }
+  const usage = {input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0};
+  console.log(JSON.stringify({type: "stream_event", event: {type: "message_stop"}}));
+  console.log(JSON.stringify({type: "assistant", message: {id: "m_forget", role: "assistant", content: [{type: "text", text: "ok"}], stop_reason: "end_turn", usage}}));
+  console.log(JSON.stringify({type: "result", subtype: "success", is_error: false, usage}));
+}
+`,
+    "utf8",
+  );
+  await chmod(executable, 0o755);
+
+  const model = "claude-sonnet-4-5-20250929";
+  const usage = { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+  const user = (text: string, timestamp: number): Message => ({ role: "user", content: text, timestamp });
+  const reply = (timestamp: number): Message => ({
+    role: "assistant", provider: "claude-code", api: "claude-code-stream-json", model,
+    content: [{ type: "text", text: "ok" }], usage, stopReason: "stop", timestamp,
+  });
+  const turn = (messages: Message[]) => runClaudeRequest({
+    sessionId: "forgetful",
+    model,
+    cwd: root,
+    frames: prepareFrames(messages),
+    systemPrompt: "system",
+    manifest: [],
+    extraBody: { tools: [] },
+    env: { PI_CLAUDE_CODE_COMMAND: executable, PROCESS_LOG: processLog },
+    upstreamUrl: `http://127.0.0.1:${port}`,
+    timeoutMs: 10_000,
+  });
+
+  try {
+    await turn([user("one", 0)]);
+    assert.equal(cachedClaudeProcessCount(), 1);
+    await turn([user("one", 0), reply(1), user("two", 2)]);
+    assert.equal((await readFile(processLog, "utf8")).trim().split("\n").length, 2, "the retry booted a fresh worker");
+    assert.equal(upstreamBodies.length, 2);
+    assert.deepEqual(
+      (JSON.parse(upstreamBodies[1]!) as { messages: Array<{ role: string }> }).messages.map((message) => message.role),
+      ["user", "assistant", "user"],
+      "the retried turn carried Pi's full history",
+    );
+  } finally {
+    await closeClaudeProcesses();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test("keeps four breakpoints when Pi history follows Claude Code's marked system tail", () => {

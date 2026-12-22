@@ -8,13 +8,23 @@ import { envFlagEnabled } from "./env.ts";
 export const ALLOW_USAGE_CREDITS_ENV = "PI_CLAUDE_CODE_ALLOW_USAGE_CREDITS";
 
 /** Claude Code's `rate_limit_event.rate_limit_info`, as far as this extension relies on it. */
+export interface RateLimitWindow {
+  utilization?: number;
+  resetsAt?: number;
+}
+
 export interface RateLimitInfo {
   status?: string;
   rateLimitType?: string;
   resetsAt?: number;
-  isUsingOverage?: boolean;
+  utilization?: number;
   overageStatus?: string;
+  overageResetsAt?: number;
   overageDisabledReason?: string;
+  isUsingOverage?: boolean;
+  /** Set when the request was billed to overage even if `isUsingOverage` is not. */
+  overageInUse?: boolean;
+  unifiedWindows?: Record<string, RateLimitWindow | undefined>;
   [key: string]: unknown;
 }
 
@@ -26,6 +36,11 @@ const USAGE_CREDITS_REJECTION =
 
 export function usageCreditsAllowed(env: Record<string, string | undefined>): boolean {
   return envFlagEnabled(env[ALLOW_USAGE_CREDITS_ENV]);
+}
+
+/** Whether Claude Code reports this request as billed to usage credits. */
+export function chargedToUsageCredits(info: RateLimitInfo | undefined): info is RateLimitInfo {
+  return info?.isUsingOverage === true || info?.overageInUse === true;
 }
 
 export function usageCreditsChargeError(info: RateLimitInfo): Error {
@@ -46,4 +61,15 @@ export function describeUsageCreditsRejection(message: string): string | undefin
     "request as third-party app usage. Pi will not retry it. Original error: " +
     message
   );
+}
+
+/** Word an exhausted plan window so both Pi's retry classifier and fallback chains recognize it. */
+export function quotaExceededError(info: RateLimitInfo, failure?: string): Error {
+  const kind = info.rateLimitType ? ` (${info.rateLimitType})` : "";
+  const resets =
+    typeof info.resetsAt === "number" && Number.isFinite(info.resetsAt)
+      ? ` — resets ${new Date(info.resetsAt * 1000).toLocaleTimeString()}`
+      : "";
+  const detail = failure ? `: ${failure}` : "";
+  return new Error(`Claude quota exceeded — rate limit${kind}${resets}${detail}`);
 }

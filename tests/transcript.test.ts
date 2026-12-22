@@ -6,6 +6,7 @@ import {
   getInitialSystemMessages,
   makeReplayDiagnostic,
   normalizeInputSchema,
+  normalizeToolSchema,
   prepareFrames,
   prepareMessages,
   prepareNativeTranscript,
@@ -126,6 +127,7 @@ test("replays native signed blocks only while the visible projection is unchange
   };
   const native = {
     id: "m1",
+    model: "claude-sonnet-5-5",
     role: "assistant" as const,
     content: [
       { type: "thinking" as const, thinking: "private", signature: "signed", extra: "preserved" },
@@ -134,7 +136,9 @@ test("replays native signed blocks only while the visible projection is unchange
     stop_reason: "end_turn",
   };
   const nativeSystems = [{ role: "system", content: [{ type: "text", text: "environment" }] }];
-  assistant.diagnostics = [makeReplayDiagnostic(native, assistant, nativeSystems) as never];
+  const fullDiagnostic = makeReplayDiagnostic(native, assistant, nativeSystems);
+  assert.equal(fullDiagnostic.details.carrier.version, 1, "unrecognized native block metadata needs the full carrier");
+  assistant.diagnostics = [fullDiagnostic as never];
 
   assert.deepEqual(getInitialSystemMessages([assistant]), nativeSystems);
   const original = prepareFrames([
@@ -142,6 +146,7 @@ test("replays native signed blocks only while the visible projection is unchange
     assistant,
     { role: "user", content: "again", timestamp: 2 },
   ]);
+  assert.equal(original[1]?.message.model, native.model);
   assert.equal((original[1]?.message.content[0] as { extra?: string }).extra, "preserved");
 
   assistant.content[1] = { type: "text", text: "edited" };
@@ -275,6 +280,140 @@ test("normalizes tool schemas and builds native generation fields", () => {
       output_config: { effort: "low" },
     });
   }
+});
+
+/** Every parameter name a schema can carry, following nested combinators and local refs. */
+function parameterNames(schema: unknown, root: unknown = schema, into = new Set<string>(), depth = 0): Set<string> {
+  if (typeof schema !== "object" || schema === null || depth > 8) return into;
+  const node = schema as Record<string, unknown>;
+  if (typeof node.$ref === "string") {
+    const match = /^#\/((?:\$defs|definitions))\/([^/]+)$/u.exec(node.$ref);
+    const definitions = match && root && typeof root === "object" ? (root as Record<string, unknown>)[match[1]!] : undefined;
+    const target = match && definitions && typeof definitions === "object" ? (definitions as Record<string, unknown>)[match[2]!] : undefined;
+    return parameterNames(target, root, into, depth + 1);
+  }
+  const { properties } = node;
+  if (properties && typeof properties === "object" && !Array.isArray(properties)) {
+    for (const key of Object.keys(properties)) into.add(key);
+  }
+  for (const combinator of ["anyOf", "oneOf", "allOf"]) {
+    const branches = node[combinator];
+    if (Array.isArray(branches)) for (const branch of branches) parameterNames(branch, root, into, depth + 1);
+  }
+  return into;
+}
+
+test("a branch that is itself a combinator keeps its parameters", () => {
+  // Reading only a branch's direct `properties` dropped these, and the note
+  // still advertised the constraint, so the model was shown a schema that
+  // could not express the branch.
+  const cases: Array<{ label: string; schema: Record<string, unknown>; required?: string[] }> = [
+    {
+      label: "oneOf branch wrapping an allOf",
+      schema: {
+        oneOf: [
+          {
+            allOf: [
+              { properties: { path: { type: "string" } }, required: ["path"] },
+              { properties: { limit: { type: "number" } } },
+            ],
+          },
+          { properties: { query: { type: "string" } }, required: ["query"] },
+        ],
+      },
+    },
+    {
+      label: "anyOf branch referring to a def that wraps an allOf",
+      schema: {
+        $defs: { Wrapped: { allOf: [{ properties: { a: { type: "string" } }, required: ["a"] }] } },
+        anyOf: [{ $ref: "#/$defs/Wrapped" }, { properties: { b: { type: "number" } } }],
+      },
+    },
+    {
+      label: "allOf containing a oneOf",
+      schema: {
+        allOf: [
+          { properties: { a: { type: "string" } }, required: ["a"] },
+          { oneOf: [{ properties: { c: { type: "boolean" } } }] },
+        ],
+      },
+      required: ["a"],
+    },
+  ];
+
+  for (const { label, schema, required } of cases) {
+    const { schema: flat, note } = normalizeToolSchema(schema);
+    const expected = [...parameterNames(schema)].sort();
+    assert.deepEqual(Object.keys(flat.properties ?? {}).sort(), expected, label);
+    assert.equal(flat.type, "object", label);
+    assert.ok(note, `${label}: the constraint is still described`);
+    if (required) assert.deepEqual(flat.required, required, `${label}: conjunctive requirements survive`);
+  }
+});
+
+test("a recursive definition terminates", () => {
+  const { schema: flat } = normalizeToolSchema({
+    $defs: { Node: { properties: { name: { type: "string" } }, allOf: [{ $ref: "#/$defs/Node" }] } },
+    oneOf: [{ $ref: "#/$defs/Node" }],
+  });
+  assert.deepEqual(Object.keys(flat.properties ?? {}), ["name"]);
+});
+
+test("flattens root schema combinators while preserving nested constraints", () => {
+  const nested = normalizeInputSchema({
+    type: "object",
+    properties: {
+      target: { anyOf: [{ type: "string" }, { type: "null" }] },
+      mode: { oneOf: [{ const: "a" }, { const: "b" }] },
+    },
+    required: ["target"],
+  });
+  assert.deepEqual(nested, {
+    type: "object",
+    properties: {
+      target: { type: "string" },
+      mode: { oneOf: [{ const: "a" }, { const: "b" }] },
+    },
+    required: ["target"],
+  });
+
+  const flatted = normalizeToolSchema({
+    $defs: {
+      alpha: { type: "object", properties: { alpha: { type: "string" } }, required: ["alpha"] },
+      beta: { type: "object", properties: { beta: { type: "number" } }, required: ["beta"] },
+    },
+    properties: { shared: { type: "boolean" } },
+    oneOf: [{ $ref: "#/$defs/alpha" }, { $ref: "#/$defs/beta" }, { type: "string" }],
+    description: "Original description.",
+  });
+  assert.equal(flatted.schema.type, "object");
+  assert.equal("oneOf" in flatted.schema, false);
+  assert.deepEqual(flatted.schema.properties, {
+    shared: { type: "boolean" },
+    alpha: { type: "string" },
+    beta: { type: "number" },
+  });
+  assert.match(flatted.note ?? "", /Provide parameters for exactly one of: \(alpha\) or \(beta\)\./u);
+
+  const allOf = normalizeToolSchema({
+    type: "object",
+    properties: { base: { type: "string" } },
+    required: ["base"],
+    allOf: [{ properties: { extra: { type: "number" } }, required: ["extra"] }],
+  });
+  assert.deepEqual(allOf.schema.required, ["base", "extra"]);
+  assert.deepEqual(allOf.schema.properties, { base: { type: "string" }, extra: { type: "number" } });
+  assert.match(allOf.note ?? "", /all listed parameters apply together/u);
+
+  const prepared = prepareTools([
+    {
+      name: "probe",
+      description: "Probe tool",
+      parameters: { oneOf: [{ type: "object", properties: { a: { type: "string" } } }] },
+    },
+  ] as unknown as Tool[]);
+  assert.match(prepared.manifest[0]?.description ?? "", /^Input constraint: .*\n\nProbe tool$/u);
+  assert.equal(prepared.nativeTools[0]?.description, prepared.manifest[0]?.description);
 });
 
 test("keeps native replay only for the same model without changing the source history", () => {
@@ -493,4 +632,186 @@ test("keeps valid names and aliases long names without conflating shared prefixe
     assert.equal(piNames.get(name), names[i]);
   });
   assert.throws(() => prepareTools([tool("probe"), tool("probe")]), /Duplicate/);
+});
+
+test("recovers interrupted history, fills missing results and ignores orphaned or duplicate results", () => {
+  const model = { id: "claude-sonnet-5-5", api: "claude-code-stream-json", provider: "claude-code" } as Model<any>;
+  const call = (id: string) => ({ type: "toolCall" as const, id, name: "read", arguments: {} });
+  const assistant: AssistantMessage = {
+    role: "assistant", model: model.id, api: model.api, provider: model.provider,
+    timestamp: 2, usage, stopReason: "toolUse", content: [call("answered"), call("missing")],
+  };
+  const result = (id: string): Message => ({
+    role: "toolResult", toolCallId: id, toolName: "read", timestamp: 3, isError: false,
+    content: [{ type: "text", text: "result" }],
+  });
+  const history: Message[] = [
+    { role: "user", timestamp: 1, content: "first" }, assistant, result("answered"), result("answered"),
+    { ...assistant, stopReason: "aborted", content: [call("partial")] }, result("partial"),
+    { role: "user", timestamp: 4, content: "next" },
+  ];
+  const original = structuredClone(history);
+  const frames = prepareFrames(prepareMessages(history, model));
+  assert.equal(frames.length, 3);
+  assert.equal(frames[1]!.message.model, "claude-sonnet-5-5");
+  assert.deepEqual(frames[2]!.message.content, [
+    { type: "tool_result", tool_use_id: "answered", content: "result", is_error: false },
+    { type: "tool_result", tool_use_id: "missing", content: "No result provided", is_error: true },
+    { type: "text", text: "next" },
+  ]);
+  assert.deepEqual(history, original);
+});
+
+test("drops blank blocks and native empty turns without joining words across prompts", () => {
+  const frames = prepareFrames([
+    { role: "user", timestamp: 1, content: [{ type: "text", text: " " }, { type: "text", text: "summarize" }] },
+    { role: "assistant", timestamp: 2, provider: "claude-code", api: "claude-code-stream-json",
+      model: "default", content: [{ type: "text", text: "(no content)" }], usage, stopReason: "stop" },
+    { role: "user", timestamp: 3, content: "notes" },
+  ]);
+  assert.deepEqual(frames, [{ type: "user", message: { role: "user", content: [
+    { type: "text", text: "summarize" }, { type: "text", text: "\n\nnotes" },
+  ] } }]);
+});
+
+test("uses text for failed tool results with images but keeps successful image results", () => {
+  const content = [
+    { type: "text" as const, text: "partial output" },
+    { type: "image" as const, data: "AAAA", mimeType: "image/png" },
+    { type: "text" as const, text: "tool failed" },
+  ];
+  const frames = (isError: boolean) => prepareFrames([{
+    role: "toolResult", toolCallId: "t1", toolName: "preview", timestamp: 1, content, isError,
+  }]);
+  assert.deepEqual(frames(true)[0]!.message.content, [{
+    type: "tool_result", tool_use_id: "t1", is_error: true, content: "partial output\ntool failed",
+  }]);
+  assert.deepEqual((frames(false)[0]!.message.content[0] as { content: { type: string }[] }).content.map(({ type }) => type),
+    ["text", "image", "text"]);
+});
+
+test("separates a cancelled prompt from its follow-up without replaying partial output", () => {
+  const model = { id: "claude-haiku-4-5-20251001", api: "claude-code-stream-json", provider: "claude-code" } as Model<any>;
+  const history: Message[] = [
+    { role: "user", timestamp: 1, content: "count" },
+    { role: "assistant", timestamp: 2, provider: model.provider, api: model.api, model: model.id, usage,
+      stopReason: "aborted", content: [{ type: "text", text: "1 2 3" }, { type: "toolCall", name: "read", id: "partial", arguments: {} }] },
+    { role: "user", timestamp: 3, content: "recall the marker" },
+  ];
+  const original = structuredClone(history);
+  const frames = prepareFrames(prepareMessages(history, model));
+  assert.deepEqual(frames.map(f => [f.type, f.shouldQuery, f.message.content]), [
+    ["user", false, [{ type: "text", text: "count" }]],
+    ["assistant", undefined, [{ type: "text", text: "[Response interrupted by user.]" }]],
+    ["user", undefined, [{ type: "text", text: "recall the marker" }]],
+  ]);
+  assert.deepEqual(history, original);
+});
+
+test("system updates do not erase an interruption, and a successful retry supersedes it", () => {
+  const model = { id: "claude-haiku-4-5-20251001", api: "claude-code-stream-json", provider: "claude-code" } as Model<any>;
+  const prompt: Message = { role: "user", timestamp: 1, content: "count" };
+  const update: Message = { role: "system", timestamp: 2, content: "Updated instructions" };
+  const aborted: AssistantMessage = { role: "assistant", timestamp: 3, provider: model.provider,
+    api: model.api, model: model.id, usage, stopReason: "aborted", content: [] };
+  const next: Message = { role: "user", timestamp: 5, content: "new task" };
+  const interrupted = [prompt, update, aborted];
+  const prepare = (messages: Message[]) => prepareFrames(prepareMessages(messages, model));
+  assert.deepEqual(prepare(interrupted).map(f => f.type), ["user"], "a retry needs the original prompt, not a trailing marker");
+  assert.deepEqual(prepare([...interrupted, next]).map(f => f.type), ["user", "assistant", "user"]);
+  const retried: AssistantMessage = { ...aborted, timestamp: 4, stopReason: "stop", content: [{ type: "text", text: "done" }] };
+  assert.deepEqual(prepare([...interrupted, retried, next]), prepare([prompt, update, retried, next]));
+});
+
+test("round-trips persisted compact and full replay carriers without changing native block bytes", () => {
+  const alias = "mcp__" + "long-tool-".repeat(7);
+  const visible = ["", "hello", " Unicode 🐙\n", " ", "x".repeat(8192)];
+  const signed = ["none", "thinking", "empty thinking", "redacted"] as const;
+  const toolModes = ["none", "plain", "direct", "unknown-field"] as const;
+  let compact = 0;
+  let full = 0;
+  for (const text of visible) for (const thinking of signed) for (const mode of toolModes) {
+    const output: AssistantMessage = {
+      role: "assistant", provider: "claude-code", api: "claude-code-stream-json", model: "default",
+      usage, stopReason: "stop", timestamp: 1, content: [],
+    };
+    const native: Parameters<typeof makeReplayDiagnostic>[0] = {
+      role: "assistant", model: "claude-opus-5-5", content: [],
+    };
+    if (thinking === "redacted") {
+      output.content.push({ type: "thinking", thinking: "[Reasoning redacted]", redacted: true, thinkingSignature: "opaque" });
+      native.content.push({ type: "redacted_thinking", data: "opaque" });
+    } else if (thinking !== "none") {
+      const thought = thinking === "thinking" ? "private" : "";
+      output.content.push({ type: "thinking", thinking: thought, thinkingSignature: "signed" });
+      native.content.push({ type: "thinking", thinking: thought, signature: "signed" });
+    }
+    if (text) {
+      output.content.push({ type: "text", text });
+      native.content.push({ type: "text", text });
+    }
+    if (mode !== "none") {
+      // Obtain the public inventory's name to simulate an echoed MCP call.
+      const name = prepareTools([tool(alias)]).nativeTools[0]!.name as string;
+      const input = { nested: ["雪", null, { flag: true }] };
+      output.content.push({ type: "toolCall", id: "t1", name: alias, arguments: input });
+      native.content.push({ type: "tool_use", id: "t1", name, input,
+        ...(mode === "direct" ? { caller: { type: "direct" } } : {}),
+        ...(mode === "unknown-field" ? { new_field: true } : {}),
+      });
+    }
+    const snapshot = [{ role: "system", content: "snapshot" }];
+    const diagnostic = makeReplayDiagnostic(native, output, snapshot);
+    if (diagnostic.details.carrier.version === 2) compact++;
+    else full++;
+    const expectFull = mode === "unknown-field" || (!!text && !text.trim());
+    assert.equal(diagnostic.details.carrier.version, expectFull ? 1 : 2);
+    const persisted: AssistantMessage = JSON.parse(JSON.stringify({ ...output, diagnostics: [diagnostic] }));
+    assert.deepEqual(getInitialSystemMessages([persisted]), snapshot);
+    const messages: Message[] = [{ role: "user", timestamp: 0, content: "start" }, persisted,
+      { role: "user", timestamp: 2, content: "continue" }];
+    const replay = prepareFrames(messages).find((frame) => frame.type === "assistant");
+    if (native.content.length) assert.equal(replay?.message.model, native.model);
+    assert.equal(JSON.stringify(replay?.message.content ?? []), JSON.stringify(native.content));
+    if (!expectFull && thinking !== "none") {
+      persisted.content.push({ type: "text", text: "edited" });
+      const edited = prepareFrames(messages).find((frame) => frame.type === "assistant");
+      assert.ok(edited);
+      assert.doesNotMatch(JSON.stringify(edited.message.content), /"(?:redacted_)?thinking"/u);
+      if (mode === "direct") {
+        const call = (edited.message.content as typeof native.content).find((block) => block.type === "tool_use");
+        assert.ok(call);
+        assert.equal(call.caller, undefined, "edited turns use the ordinary canonical replay path");
+      }
+    }
+  }
+  assert.ok(compact > full);
+});
+
+test("counts the interruption marker as the assistant boundary a native plan names", () => {
+  // A native system injection is addressed by assistant ordinal, and the marker is
+  // a real assistant turn on the wire. If the plan skipped it, the note would be
+  // addressed past the follow-up prompt instead of before it.
+  const model = { id: "claude-opus-5-5", api: "claude-code", provider: "claude-code" } as Model<any>;
+  const aborted: AssistantMessage = {
+    role: "assistant", provider: model.provider, api: model.api, model: model.id, usage,
+    stopReason: "aborted", timestamp: 3,
+    content: [{ type: "text", text: "1 2 3" }],
+  };
+  const history: Message[] = [
+    { role: "system", content: "base", toolsAdded: [tool("alpha")], timestamp: 0 },
+    { role: "user", content: "count", timestamp: 1 },
+    { role: "system", content: "beta is available", toolsAdded: [tool("beta")], timestamp: 2 },
+    aborted,
+    { role: "user", content: "recall the marker", timestamp: 4 },
+  ];
+
+  const prepared = prepareMessages(history, model);
+  const assistants = prepareFrames(prepared).filter((frame) => frame.type === "assistant");
+  assert.equal(assistants.length, 1);
+  assert.deepEqual(assistants[0]?.message.content, [{ type: "text", text: "[Response interrupted by user.]" }]);
+
+  const plan = prepareNativeTranscript(prepared, true)!;
+  assert.equal(plan.systemInjections.length, 1);
+  assert.equal(plan.systemInjections[0]?.beforeAssistant, 0, "the note belongs before the marker, not at the tail");
 });

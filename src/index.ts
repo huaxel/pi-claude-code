@@ -1,14 +1,79 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { getClaudeStatus } from "./claude-cli.ts";
-import { claudeCodeEnv, createClaudeCodeProvider } from "./provider.ts";
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { createClaudeCodeProvider } from "./provider.ts";
+
+function parseJSON(text: string, source: string) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error(`Invalid JSON in ${source}`);
+  }
+}
+
+function configuredProviders() {
+  const file = join(getAgentDir(), "claude-code.json");
+  let config;
+  try {
+    config = parseJSON(readFileSync(file, "utf8"), file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    config = {};
+  }
+  if (!config || typeof config !== "object" || Array.isArray(config)) {
+    throw new Error(`Expected an object in ${file}`);
+  }
+  const { includeDefault = true, profiles: configured = {} } = config as {
+    includeDefault?: unknown;
+    profiles?: unknown;
+  };
+  if (typeof includeDefault !== "boolean") throw new Error(`Expected a boolean includeDefault in ${file}`);
+  const override = process.env.PI_CLAUDE_CODE_PROFILES;
+  const source = override ? "PI_CLAUDE_CODE_PROFILES" : file;
+  const profiles: unknown = override ? parseJSON(override, source) : configured;
+  if (!profiles || typeof profiles !== "object" || Array.isArray(profiles)) {
+    throw new Error(`Expected a profile map in ${source}`);
+  }
+  const primary = includeDefault ? createClaudeCodeProvider() : undefined;
+  const providers = primary ? [primary] : [];
+  for (const [name, value] of Object.entries(profiles)) {
+    const configDir = typeof value === "string" && value.startsWith("~/") ? join(homedir(), value.slice(2)) : value;
+    providers.push(createClaudeCodeProvider({ name, configDir: configDir as string }));
+  }
+  return { primary, providers };
+}
 
 export default function claudeCodeExtension(pi: ExtensionAPI): void {
-  pi.registerProvider(createClaudeCodeProvider());
+  const { primary, providers } = configuredProviders();
+  for (const provider of providers) pi.registerProvider(provider);
+
+  // Startup answered auth checks from the saved login status. Check for real
+  // in the background and, if a status changed, have Pi check that provider
+  // again so its models appear or disappear without a restart.
+  pi.on("session_start", (_event, ctx) => {
+    for (const provider of providers) {
+      void provider
+        .revalidateStatus()
+        .then((changed) =>
+          changed ? ctx.modelRegistry.refresh({ providers: [provider.id], allowNetwork: false }) : undefined,
+        )
+        .catch(() => {});
+    }
+  });
 
   pi.registerCommand("claude-code-status", {
     description: "Check the Claude Code executable and subscription login",
     handler: async (_args, ctx) => {
-      const status = await getClaudeStatus(claudeCodeEnv(), ctx.signal);
+      const provider = providers.find((candidate) => candidate.id === ctx.model?.provider) ?? primary;
+      if (!provider) {
+        ctx.ui.notify(
+          providers.length ? "Select a Claude Code profile first" : "No Claude Code profiles configured",
+          "info",
+        );
+        return;
+      }
+      const status = await provider.checkStatus(ctx.signal);
       if (!status.available || !status.loggedIn) {
         ctx.ui.notify(status.detail ?? "Claude Code is not ready", "error");
         return;

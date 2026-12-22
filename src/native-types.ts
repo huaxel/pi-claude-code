@@ -38,6 +38,7 @@ export interface NativeFrame {
   message: {
     role: "user" | "assistant";
     content: unknown[];
+    /** Claude Code checks this before replaying signed thinking. */
     model?: string;
   };
   shouldQuery?: false;

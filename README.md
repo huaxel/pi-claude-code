@@ -34,12 +34,24 @@ execution. Claude Code only talks to the model. It never runs tools itself.
   ```
 
 - A Claude subscription that you are logged into with Claude Code
+- An up-to-date Claude Code CLI. If replay reports a different number of user
+  messages than Pi's history, check `claude --version` and update Claude Code
+  before retrying. This error can also indicate a replay compatibility bug.
 
 ## Installation
 
+Install the [maintained fork](https://github.com/huaxel/pi-claude-code), not
+alongside [upstream](https://github.com/earendil-works/pi-claude-code). Both
+register the same `claude-code` provider. If you already have upstream
+installed, remove its exact source as shown by `pi list` before installing:
+
 ```sh
-pi install https://github.com/earendil-works/pi-claude-code
+pi install git:github.com/huaxel/pi-claude-code@main
 ```
+
+`main` tracks the latest changes. For a stable install or managed Pi settings,
+replace `main` with a tested commit SHA and use that source in `packages`.
+Restart Pi or use `/reload`. To roll back, restore the previous package source.
 
 Then pick a model from the **Claude Code Subscription (Experimental)** provider
 in Pi.
@@ -60,6 +72,11 @@ or store your Claude Code credentials.
 Run `/claude-code-status` in Pi to check that Claude Code is installed and
 logged in.
 
+To keep startup fast, the extension saves the last logged-in status (not
+credentials) in `~/.pi/agent/cache/claude-code-status.json` and checks the real
+status in the background after Pi starts. After you log out, the models
+disappear from the model list a moment after startup.
+
 ## Configuration
 
 These environment variables are optional:
@@ -71,6 +88,64 @@ These environment variables are optional:
 - `PI_CLAUDE_CODE_POWERSHELL`: PowerShell executable used to run a `.ps1`
   `PI_CLAUDE_CODE_COMMAND` (default: `pwsh` when installed, otherwise
   `powershell.exe`).
+- `PI_CLAUDE_CODE_UPSTREAM_URL`: where the turn relay sends Claude Code's
+  Messages requests (default: `https://api.anthropic.com`). Use it to put a
+  local gateway in front of Anthropic. It must be HTTPS or loopback HTTP; a
+  path prefix is kept. Claude Code's own login is still sent with each request.
+  The relay also forwards an allowlist of Pi request metadata headers
+  (`x-bili-plugin*`, `x-session-id`, `x-request-id`) added in
+  `before_provider_headers`, so the gateway can match a request to its Pi
+  session. It never forwards other Pi headers and never replaces a header
+  Claude Code sent.
+- `PI_CLAUDE_CODE_TRACE_DIR`: directory for an opt-in request trace. When set,
+  each turn appends one JSON line describing the request as Claude Code sent it
+  and as the relay forwarded it — model, system and tool counts, one digest per
+  message, cumulative prefix digests, every `cache_control` position — together
+  with response status, token usage, and the relay outcome. Only digests and
+  counts are recorded, never message text or tool arguments; failures are kept
+  as a kind and a digest rather than as text. Digests are keyed by a random
+  owner-only `trace.key` in the directory, so a shared trace cannot be used to
+  confirm guessed content, while turns remain comparable within the directory.
+  Files are owner-only, and tracing is off unless this variable is set.
+  `npm run trace:report -- <dir>` prints a per-session summary of cache reuse,
+  the turn where history first stopped being append-only, and breakpoint
+  movement. The extension also reports a `claude-code.cache-rewrite` diagnostic
+  on an assistant message when Pi's history was rewritten rather than appended
+  between turns and the turn read back less cache than the previous one had
+  cached — how an extension that injects a per-request message without
+  persisting it shows up.
+
+### Named profiles
+
+To add a login without changing the default, sign in with the CLI in a
+separate directory. For example:
+
+```sh
+CLAUDE_CONFIG_DIR="$HOME/.claude-work" claude auth login
+```
+
+Create `claude-code.json` in Pi's agent directory (normally `~/.pi/agent/`):
+
+```json
+{
+  "includeDefault": true,
+  "profiles": {
+    "work": "~/.claude-work"
+  }
+}
+```
+
+Use absolute paths or `~/` for the current user's home directory. Names start
+with a lowercase letter or digit and may also contain hyphens and underscores.
+Only the user-level file is read, never a project file. To override the whole
+map for one run, set `PI_CLAUDE_CODE_PROFILES` to a JSON object such as
+`{"test":"~/.claude-test"}` or `{}` to disable extra profiles. Set
+`"includeDefault": false` to register only named profiles.
+
+Named profiles ignore shell-wide Claude Code OAuth tokens, and profiles whose
+directory does not exist are skipped. Pi still owns the conversation: switching
+profiles can send the existing conversation and tool results to another
+account, so start a new session when crossing workspace boundaries.
 
 ### Windows
 
@@ -111,8 +186,8 @@ of the discovery settings.
 ## Usage and billing
 
 Requests made through this extension count against your Claude subscription's
-usage quota and rate limits, the same as any other Claude Code usage. The
-extension does not give you separate or unlimited usage.
+usage quota and rate limits when Anthropic accepts the request on your plan.
+The extension does not give you separate or unlimited usage.
 
 The extension ignores `ANTHROPIC_API_KEY` in Claude Code child processes without
 changing your environment. To avoid silently changing how you're authenticated

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { isRetryableAssistantError, type AssistantMessage } from "@earendil-works/pi-ai";
-import { ALLOW_USAGE_CREDITS_ENV, describeUsageCreditsRejection, usageCreditsAllowed } from "../src/billing.ts";
+import { ALLOW_USAGE_CREDITS_ENV, chargedToUsageCredits, describeUsageCreditsRejection, quotaExceededError, usageCreditsAllowed, type RateLimitInfo } from "../src/billing.ts";
 import { closeClaudeProcesses, runClaudeRequest } from "../src/claude-cli.ts";
 import { normalizeError } from "../src/stream.ts";
 
@@ -44,6 +44,26 @@ test("rewrites usage-credit rejections into non-retryable billing errors", () =>
   assert.equal(describeUsageCreditsRejection("Claude Code API error: overloaded"), undefined);
 });
 
+test("names exhausted plan windows as quota rate limits for fallback chains", () => {
+  const message = normalizeError(
+    quotaExceededError(
+      { status: "rejected", rateLimitType: "five_hour", resetsAt: 1796083200 },
+      "Claude Code request failed: error_during_execution",
+    ),
+  );
+  assert.match(message, /^Claude quota exceeded — rate limit \(five_hour\) — resets /u);
+  assert.match(message, /: Claude Code request failed: error_during_execution$/u);
+  assert.doesNotMatch(message, /Claude Code billing/);
+  assert.equal(isRetryableAssistantError(failedMessage(`${message} 429 overloaded`)), false);
+});
+
+test("overageInUse counts as a usage-credit charge", () => {
+  assert.equal(chargedToUsageCredits({ isUsingOverage: true }), true);
+  assert.equal(chargedToUsageCredits({ isUsingOverage: false, overageInUse: true }), true);
+  assert.equal(chargedToUsageCredits({ isUsingOverage: false }), false);
+  assert.equal(chargedToUsageCredits(undefined), false);
+});
+
 test("usage credits are opt-in", () => {
   assert.equal(usageCreditsAllowed({}), false);
   assert.equal(usageCreditsAllowed({ [ALLOW_USAGE_CREDITS_ENV]: "0" }), false);
@@ -81,6 +101,10 @@ for await (const line of input) {
     status: process.env.FAKE_STATUS, rateLimitType: "five_hour", isUsingOverage: process.env.FAKE_OVERAGE === "1",
     overageStatus: "allowed"
   }}));
+  if (process.env.FAKE_RESULT_ERROR === "1") {
+    console.log(JSON.stringify({type: "result", subtype: "error_during_execution", is_error: true, usage}));
+    continue;
+  }
   console.log(JSON.stringify({type: "result", subtype: "success", is_error: false, usage}));
 }
 `,
@@ -94,7 +118,7 @@ for await (const line of input) {
   }
   await chmod(executable, 0o755);
 
-  const request = (env: Record<string, string>) =>
+  const request = (env: Record<string, string>, onRateLimit?: (info: RateLimitInfo) => void) =>
     runClaudeRequest({
       model: "sonnet",
       cwd: root,
@@ -104,12 +128,27 @@ for await (const line of input) {
       extraBody: { tools: [] },
       env: { PI_CLAUDE_CODE_COMMAND: executable, ...env },
       timeoutMs: 5_000,
+      onRateLimit,
     });
 
   try {
-    const plan = await request({ FAKE_STATUS: "allowed", FAKE_OVERAGE: "0" });
+    const observed: RateLimitInfo[] = [];
+    const plan = await request({ FAKE_STATUS: "allowed", FAKE_OVERAGE: "0" }, (info) => observed.push(info));
     assert.equal(plan.rateLimit?.status, "allowed");
     assert.equal(plan.rateLimit?.isUsingOverage, false);
+    assert.equal(observed.length, 1);
+    assert.equal(observed[0]?.status, "allowed");
+
+    await assert.rejects(
+      request({ FAKE_STATUS: "rejected", FAKE_OVERAGE: "0", FAKE_RESULT_ERROR: "1" }),
+      (error: Error) => {
+        assert.match(error.message, /^Claude quota exceeded — rate limit \(five_hour\)/u);
+        assert.match(error.message, /: Claude Code request failed: error_during_execution$/u);
+        assert.doesNotMatch(error.message, /Claude Code billing/);
+        assert.equal(isRetryableAssistantError(failedMessage(error.message)), false);
+        return true;
+      },
+    );
 
     await assert.rejects(
       request({ FAKE_STATUS: "allowed_warning", FAKE_OVERAGE: "1" }),

@@ -1,7 +1,11 @@
+import { stat } from "node:fs/promises";
+import { isAbsolute } from "node:path";
 import {
+  appendAssistantMessageDiagnostic,
   calculateCost,
   collapseSystemMessages,
   createAssistantMessageEventStream,
+  getCurrentSystemMessage,
   getCurrentSystemPrompt,
   getCurrentTools,
   getInitialSystemMessage,
@@ -16,11 +20,14 @@ import {
   type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { describeUsageCreditsRejection } from "./billing.ts";
+import { describeHistoryRewrite, observeTurn } from "./cache-watch.ts";
 import { runClaudeRequest } from "./claude-cli.ts";
-import { nativeModel, supportsNativeToolChanges } from "./model-catalog.ts";
+import { defaultCatalog } from "./model-catalog.ts";
+import { rateLimitResponse } from "./rate-limit.ts";
 import type { AnthropicStreamEvent, NativeContentBlock, NativeMessage, NativeUsage } from "./native-types.ts";
 import {
   buildExtraBody,
+  canonicalizeToolUseNames,
   getInitialSystemMessages,
   makeReplayDiagnostic,
   NATIVE_TOOL_CHANGES_BETA,
@@ -28,7 +35,7 @@ import {
   prepareMessages,
   prepareNativeTranscript,
   prepareTools,
-  TOOL_PREFIX,
+  resolveToolName,
 } from "./transcript.ts";
 
 interface IndexedText {
@@ -126,8 +133,7 @@ function comparableContent(content: AssistantMessage["content"]): unknown[] {
 // with a "not found" tool result the model can recover from, so the name passes
 // through rather than failing the turn.
 function piToolName(nativeName: string, piNames: Map<string, string>): string {
-  const wireName = nativeName.startsWith(TOOL_PREFIX) ? nativeName.slice(TOOL_PREFIX.length) : nativeName;
-  return piNames.get(wireName) ?? wireName;
+  return resolveToolName(nativeName, piNames).piName;
 }
 
 function nativeContent(content: NativeContentBlock[], piNames: Map<string, string>): AssistantMessage["content"] {
@@ -158,13 +164,22 @@ function nativeContent(content: NativeContentBlock[], piNames: Map<string, strin
 class EventTranslator {
   private readonly nativeToContent = new Map<number, number>();
   private sawContentEvent = false;
+  private readonly model: Model<any>;
+  private readonly output: AssistantMessage;
+  private readonly stream: AssistantMessageEventStream;
+  private readonly piNames: Map<string, string>;
 
   constructor(
-    private readonly model: Model<any>,
-    private readonly output: AssistantMessage,
-    private readonly stream: AssistantMessageEventStream,
-    private readonly piNames: Map<string, string>,
-  ) {}
+    model: Model<any>,
+    output: AssistantMessage,
+    stream: AssistantMessageEventStream,
+    piNames: Map<string, string>,
+  ) {
+    this.model = model;
+    this.output = output;
+    this.stream = stream;
+    this.piNames = piNames;
+  }
 
   event(event: AnthropicStreamEvent): void {
     switch (event.type) {
@@ -200,6 +215,7 @@ class EventTranslator {
     usage: NativeUsage,
     initialSystemMessages?: unknown[],
   ): void {
+    canonicalizeToolUseNames(message, this.piNames);
     const authoritative = nativeContent(message.content, this.piNames);
     if (!this.sawContentEvent) {
       this.emitComplete(authoritative);
@@ -322,6 +338,7 @@ class EventTranslator {
 
 export function normalizeError(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
+  if (/^Claude quota exceeded\b/u.test(message)) return message;
   const usageCredits = describeUsageCreditsRejection(message);
   if (usageCredits) return usageCredits;
   if (/prompt is too long|context(?:_| )length|context window exceeded|too many input tokens/iu.test(message)) {
@@ -330,10 +347,40 @@ export function normalizeError(error: unknown): string {
   return message;
 }
 
+const CWD_SECTION = /^<cwd>\n([^\n]+)\n<\/cwd>$/u;
+
+interface SessionCwd {
+  cwd: string;
+  /** Set when the session named a cwd that could not be used. */
+  rejected?: { cwd?: string; reason: "malformed-section" | "not-absolute" | "not-a-directory" | "unavailable" };
+}
+
+/**
+ * Pi passes no cwd to providers, but its structured system prompt carries the
+ * session cwd as the `cwd` section. Read that section by name, not by searching
+ * the rendered prompt, so project instructions or extension sections that
+ * contain `<cwd>` text cannot redirect Claude Code.
+ */
+async function resolveSessionCwd(messages: TranscriptContext["messages"]): Promise<SessionCwd> {
+  const section = getCurrentSystemMessage(messages)?.sections?.cwd;
+  if (section === undefined || section === null) return { cwd: process.cwd() };
+  const requested = CWD_SECTION.exec(section)?.[1];
+  if (requested === undefined) return { cwd: process.cwd(), rejected: { reason: "malformed-section" } };
+  if (!isAbsolute(requested)) {
+    return { cwd: process.cwd(), rejected: { cwd: requested, reason: "not-absolute" } };
+  }
+  const entry = await stat(requested).catch(() => undefined);
+  if (!entry?.isDirectory()) {
+    return { cwd: process.cwd(), rejected: { cwd: requested, reason: entry ? "not-a-directory" : "unavailable" } };
+  }
+  return { cwd: requested };
+}
+
 export function streamClaudeCode(
   model: Model<any>,
   sourceContext: TranscriptContext,
   options?: SimpleStreamOptions,
+  catalog = defaultCatalog,
 ): AssistantMessageEventStream {
   const stream = createAssistantMessageEventStream();
   const output: AssistantMessage = {
@@ -352,7 +399,7 @@ export function streamClaudeCode(
       const context = { ...sourceContext, messages: prepareMessages(sourceContext.messages, model) };
       const nativeTranscript = prepareNativeTranscript(
         context.messages,
-        supportsNativeToolChanges(model.id),
+        catalog.supportsNativeToolChanges(model.id),
       );
       const transcript = nativeTranscript ? context : collapseSystemMessages(context);
       const initialSystem = getInitialSystemMessage(transcript.messages);
@@ -365,17 +412,30 @@ export function streamClaudeCode(
       const frames = prepareFrames(transcript.messages);
       const initialSystemMessages = getInitialSystemMessages(transcript.messages);
       const preparedTools = prepareTools(tools);
+      // Match the budget Pi uses for length recovery, unless the caller overrides it.
+      const maxTokens = options?.maxTokens ?? (model.maxTokens > 0 ? model.maxTokens : undefined);
       const extraBody = buildExtraBody(
         model.id,
         nativeTranscript?.requestTools ?? preparedTools.nativeTools,
-        options,
+        { ...options, maxTokens },
+        catalog,
       );
       const translator = new EventTranslator(model, output, stream, preparedTools.piNames);
 
       stream.push({ type: "start", partial: output });
+      options?.signal?.throwIfAborted();
+      const sessionCwd = await resolveSessionCwd(sourceContext.messages);
+      if (sessionCwd.rejected) {
+        appendAssistantMessageDiagnostic(output, {
+          type: "claude-code.cwd-fallback",
+          timestamp: Date.now(),
+          details: { ...sessionCwd.rejected, fallback: sessionCwd.cwd },
+        });
+      }
+
       const response = await runClaudeRequest({
-        model: nativeModel(model.id),
-        cwd: process.cwd(),
+        model: catalog.nativeModel(model.id),
+        cwd: sessionCwd.cwd,
         frames,
         systemPrompt,
         manifest: preparedTools.manifest,
@@ -383,14 +443,24 @@ export function streamClaudeCode(
         signal: options?.signal,
         timeoutMs: options?.timeoutMs,
         env: options?.env,
+        headers: options?.headers,
         initialSystemMessages,
         nativeSystemInjections: nativeTranscript?.systemInjections,
         betas: nativeTranscript ? [NATIVE_TOOL_CHANGES_BETA] : undefined,
         sessionId: options?.cacheRetention === "none" ? undefined : options?.sessionId,
+        onRateLimit: (info) => {
+          void Promise.resolve(options?.onResponse?.(rateLimitResponse(info), model)).catch(() => {});
+        },
         onEvent: (event) => translator.event(event),
       });
       translator.finish(response.message, response.usage, response.initialSystemMessages);
       output.providerThinkingLevel = options?.reasoning;
+      const rewrite = observeTurn({
+        session: options?.sessionId,
+        messages: sourceContext.messages,
+        cacheRead: response.usage?.cache_read_input_tokens,
+        cacheWrite: response.usage?.cache_creation_input_tokens,
+      });
       output.diagnostics = [
         ...(output.diagnostics ?? []),
         {
@@ -398,6 +468,15 @@ export function streamClaudeCode(
           timestamp: Date.now(),
           details: response.relay as never,
         },
+        ...(rewrite
+          ? [
+              {
+                type: "claude-code.cache-rewrite",
+                timestamp: Date.now(),
+                details: { ...rewrite, summary: describeHistoryRewrite(rewrite) } as never,
+              },
+            ]
+          : []),
         ...(response.rateLimit
           ? [
               {

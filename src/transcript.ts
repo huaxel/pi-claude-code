@@ -14,7 +14,7 @@ import {
   type Tool,
   type ToolResultMessage,
 } from "@earendil-works/pi-ai";
-import { supportsAdaptiveThinking, supportsDisabledThinking } from "./model-catalog.ts";
+import { defaultCatalog } from "./model-catalog.ts";
 import type { NativeContentBlock, NativeFrame, NativeMessage } from "./native-types.ts";
 
 export const TOOL_PREFIX = "mcp__pi__";
@@ -39,12 +39,22 @@ export interface NativeTranscriptPlan {
   systemInjections: NativeSystemInjection[];
 }
 
-interface ReplayCarrier {
+interface LegacyReplayCarrier {
   version: 1;
   message: NativeMessage;
   projection: AssistantProjection;
   initialSystemMessages?: unknown[];
 }
+
+interface CompactReplayCarrier {
+  version: 2;
+  contentHash: string;
+  directCaller?: true;
+  model?: string;
+  initialSystemMessages?: unknown[];
+}
+
+type ReplayCarrier = LegacyReplayCarrier | CompactReplayCarrier;
 
 interface AssistantProjection {
   text: string;
@@ -59,42 +69,6 @@ function nativeToolUseId(id: string): string {
   return id.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
 }
 
-/**
- * Like pi-ai's transformMessages: skip aborted or errored assistant turns and
- * their results, and answer any tool call left without a result.
- */
-function pairToolCalls(messages: Message[]): Message[] {
-  const output: Message[] = [];
-  const pending = new Map<string, string>();
-  const close = () => {
-    for (const [id, name] of pending) {
-      output.push({
-        role: "toolResult",
-        toolCallId: id,
-        toolName: name,
-        content: [{ type: "text", text: "No result provided" }],
-        isError: true,
-        timestamp: Date.now(),
-      });
-    }
-    pending.clear();
-  };
-  for (const message of messages) {
-    if (message.role === "toolResult") {
-      if (pending.delete(message.toolCallId)) output.push(message);
-      continue;
-    }
-    if (message.role !== "system") close();
-    if (message.role === "assistant") {
-      if (message.stopReason === "error" || message.stopReason === "aborted") continue;
-      for (const block of message.content) if (block.type === "toolCall") pending.set(block.id, block.name);
-    }
-    output.push(message);
-  }
-  close();
-  return output;
-}
-
 // Use the same short name in the inventory and replay, independent of tool order.
 function wireToolName(name: string): string {
   if (/^[A-Za-z0-9_-]{1,50}$/u.test(name)) return name;
@@ -102,49 +76,126 @@ function wireToolName(name: string): string {
   return `${name.replace(/[^A-Za-z0-9_-]/gu, "_").slice(0, 41)}_${digest}`;
 }
 
+export interface ResolvedToolName {
+  piName: string;
+  wireName: string;
+  known: boolean;
+}
+
+/**
+ * Map a tool_use name from Claude Code to Pi's declared tool. The model sometimes
+ * drops the MCP prefix ("powershell" for "mcp__pi__powershell") or changes case
+ * ("Bash"): exact match against the declared wire names first, then a unique
+ * case-insensitive match. Unknown names keep Pi's "not found" recovery path so
+ * the model can correct itself instead of failing the whole turn.
+ */
+export function resolveToolName(nativeName: string, piNames: Map<string, string>): ResolvedToolName {
+  const prefixed = nativeName.slice(0, TOOL_PREFIX.length).toLowerCase() === TOOL_PREFIX;
+  const stripped = prefixed ? nativeName.slice(TOOL_PREFIX.length) : nativeName;
+  const exact = piNames.get(stripped);
+  if (exact !== undefined) return { piName: exact, wireName: stripped, known: true };
+  const folded = stripped.toLowerCase();
+  const matches = [...piNames.keys()].filter((name) => name.toLowerCase() === folded);
+  if (matches.length === 1) {
+    const wireName = matches[0]!;
+    return { piName: piNames.get(wireName)!, wireName, known: true };
+  }
+  const fallback = nativeName.startsWith(TOOL_PREFIX) ? nativeName.slice(TOOL_PREFIX.length) : nativeName;
+  return { piName: fallback, wireName: stripped, known: false };
+}
+
+/** Rewrite known tool_use names to their declared native form so history replays the name the API was given. */
+export function canonicalizeToolUseNames(message: NativeMessage, piNames: Map<string, string>): void {
+  for (const block of message.content) {
+    if (block.type !== "tool_use") continue;
+    const resolved = resolveToolName(block.name, piNames);
+    if (resolved.known) block.name = `${TOOL_PREFIX}${resolved.wireName}`;
+  }
+}
+
 export function prepareMessages(messages: Message[], model: Model<any>): Message[] {
-  const toolCallIds = new Map<string, string>();
-  return pairToolCalls(messages).map((message) => {
-    if (message.role === "toolResult") {
-      const id = toolCallIds.get(message.toolCallId);
-      return id && id !== message.toolCallId ? { ...message, toolCallId: id } : message;
+  // Never replay a partial assistant stream. Every complete call must be
+  // answered exactly once before the next user or assistant turn.
+  const history: Message[] = [];
+  let interruption: { index: number; marker: AssistantMessage } | undefined;
+  const pending = new Map<string, { id: string; tool: string; timestamp: number }>();
+  const flush = () => {
+    for (const { id, tool, timestamp } of pending.values()) {
+      history.push({
+        role: "toolResult", toolCallId: id, toolName: tool, timestamp, isError: true,
+        content: [{ type: "text", text: "No result provided" }],
+      });
     }
-    if (message.role !== "assistant") return message;
-    toolCallIds.clear();
-    if (message.provider === model.provider && message.api === model.api && message.model === model.id) {
-      return message;
-    }
-    // Reserve original IDs first so a normalized call cannot take a later
-    // sibling's valid ID. Result order need not match call order.
-    const used = new Set(message.content.flatMap((block) => (block.type === "toolCall" ? [block.id] : [])));
-    let suffix = 0;
-    function distinctToolUseId(raw: string): string {
-      const mapped = toolCallIds.get(raw);
-      if (mapped !== undefined) return mapped;
-      const base = nativeToolUseId(raw);
-      let id = base;
-      while (id !== raw && used.has(id)) {
-        const tail = `_${++suffix}`;
-        id = base.slice(0, 64 - tail.length) + tail;
+    pending.clear();
+  };
+  for (const message of messages) {
+    if (message.role === "assistant") {
+      if (message.stopReason === "aborted") {
+        if (history.findLast((entry) => entry.role !== "system")?.role === "user") {
+          // Preserve the turn boundary, not the partial text, tool calls or replay carrier.
+          interruption = { index: history.length, marker: {
+            role: "assistant", provider: model.provider, api: model.api, model: model.id,
+            timestamp: message.timestamp, usage: message.usage, stopReason: "stop",
+            content: [{ type: "text", text: "[Response interrupted by user.]" }],
+          } };
+        }
+        continue;
       }
-      used.add(id);
-      toolCallIds.set(raw, id);
-      return id;
+      if (message.stopReason === "error" || message.stopReason === "pending") continue;
+      interruption = undefined;
+      flush();
+      const sameModel = message.provider === model.provider && message.api === model.api && message.model === model.id;
+      // Reserve original IDs first so a normalized call cannot take a later
+      // sibling's valid ID. Result order need not match call order.
+      const used = new Set(message.content.flatMap((block) => (block.type === "toolCall" ? [block.id] : [])));
+      let suffix = 0;
+      const toolCallIds = new Map<string, string>();
+      function distinctToolUseId(raw: string): string {
+        const mapped = toolCallIds.get(raw);
+        if (mapped !== undefined) return mapped;
+        const base = nativeToolUseId(raw);
+        let id = base;
+        while (id !== raw && used.has(id)) {
+          const tail = `_${++suffix}`;
+          id = base.slice(0, 64 - tail.length) + tail;
+        }
+        used.add(id);
+        toolCallIds.set(raw, id);
+        return id;
+      }
+      const content = message.content.flatMap((block): AssistantMessage["content"] => {
+        if (block.type === "toolCall") {
+          const id = sameModel ? block.id : distinctToolUseId(block.id);
+          pending.set(block.id, { id, tool: block.name, timestamp: message.timestamp });
+          if (sameModel) return [block];
+          const { thoughtSignature, ...toolCall } = block;
+          return [{ ...toolCall, id }];
+        }
+        if (sameModel) return [block];
+        // Unlike visible text, signatures and thinking belong to a single model.
+        return block.type === "text" ? [{ type: "text", text: block.text }] : [];
+      });
+      history.push(sameModel ? message : {
+        ...message,
+        diagnostics: message.diagnostics?.filter((item) => item.type !== NATIVE_REPLAY_DIAGNOSTIC),
+        content,
+      });
+    } else if (message.role === "toolResult") {
+      const call = pending.get(message.toolCallId);
+      if (!call) continue;
+      pending.delete(message.toolCallId);
+      history.push(call.id === message.toolCallId ? message : { ...message, toolCallId: call.id });
+    } else {
+      if (message.role === "user") {
+        if (interruption) history.splice(interruption.index, 0, interruption.marker);
+        interruption = undefined;
+        flush();
+      }
+      history.push(message);
     }
-    return {
-      ...message,
-      diagnostics: message.diagnostics?.filter((item) => item.type !== NATIVE_REPLAY_DIAGNOSTIC),
-      content: message.content.flatMap((block): AssistantMessage["content"] => {
-        // Like pi-ai, drop thinking from other models: signatures only validate
-        // for their own model, and replaying it as text reads as visible reply.
-        if (block.type === "thinking") return [];
-        if (block.type === "text") return [{ type: "text", text: block.text }];
-        const id = distinctToolUseId(block.id);
-        const { thoughtSignature, ...toolCall } = block;
-        return [{ ...toolCall, id }];
-      }),
-    };
-  });
+  }
+  flush();
+  return history;
 }
 
 function clone<T>(value: T): T {
@@ -166,7 +217,9 @@ function assistantProjection(message: AssistantMessage): AssistantProjection {
 function isReplayCarrier(value: unknown): value is ReplayCarrier {
   if (!value || typeof value !== "object") return false;
   const carrier = value as Partial<ReplayCarrier>;
-  return carrier.version === 1 && !!carrier.message && !!carrier.projection;
+  if (carrier.version === 1) return Array.isArray(carrier.message?.content) && !!carrier.projection;
+  return carrier.version === 2 && typeof carrier.contentHash === "string" &&
+    /^[a-f0-9]{64}$/u.test(carrier.contentHash) && (carrier.directCaller === undefined || carrier.directCaller === true);
 }
 
 function replayCarrier(message: AssistantMessage): ReplayCarrier | undefined {
@@ -197,31 +250,24 @@ function imageBlock(block: ImageContent): Record<string, unknown> {
 }
 
 function userContent(content: string | (TextContent | ImageContent)[]): unknown[] {
-  // Claude Code drops blank text blocks from user messages, so one kept here
-  // would have no counterpart in its request.
   if (typeof content === "string") return content.trim() ? [{ type: "text", text: sanitizeSurrogates(content) }] : [];
-  return content
-    .filter((block) => block.type !== "text" || block.text.trim())
-    .map((block) =>
-      block.type === "text" ? { type: "text", text: sanitizeSurrogates(block.text) } : imageBlock(block),
-    );
+  return content.flatMap((block): unknown[] =>
+    block.type === "text" ? (block.text.trim() ? [{ type: "text", text: sanitizeSurrogates(block.text) }] : []) : [imageBlock(block)],
+  );
 }
 
 function toolResultContent(message: ToolResultMessage): string | unknown[] {
+  // Claude Code flattens failed results to text before the relay sees them.
+  // Use that form from the start so the canonical content can still align.
   const hasImages = message.content.some((block) => block.type === "image");
-  // Claude Code flattens an error tool result to one text string and drops its
-  // images, so Pi's blocks would no longer line up with the request it sends.
-  if (!hasImages || message.isError) {
-    return sanitizeSurrogates(
-      message.content
-        .filter((block): block is TextContent => block.type === "text")
-        .map((block) => block.text)
-        .join("\n"),
-    );
+  if (message.isError || !hasImages) {
+    const text = message.content
+      .filter((block): block is TextContent => block.type === "text")
+      .map((block) => block.text)
+      .join("\n");
+    return sanitizeSurrogates(message.isError && !text.trim() ? "Tool returned an error without text" : text);
   }
-  return message.content.map((block) =>
-    block.type === "text" ? { type: "text", text: sanitizeSurrogates(block.text) } : imageBlock(block),
-  );
+  return userContent(message.content);
 }
 
 function canonicalAssistantContent(message: AssistantMessage): NativeContentBlock[] {
@@ -229,7 +275,7 @@ function canonicalAssistantContent(message: AssistantMessage): NativeContentBloc
   for (const block of message.content) {
     if (block.type === "text" && block.text.trim()) {
       blocks.push({ type: "text", text: sanitizeSurrogates(block.text) });
-    } else if (block.type === "thinking" && block.thinking.trim() && block.thinkingSignature) {
+    } else if (block.type === "thinking" && block.thinkingSignature) {
       if (block.redacted) {
         blocks.push({ type: "redacted_thinking", data: block.thinkingSignature });
       } else {
@@ -251,13 +297,29 @@ function canonicalAssistantContent(message: AssistantMessage): NativeContentBloc
   return blocks;
 }
 
+function withDirectCaller(content: NativeContentBlock[]): NativeContentBlock[] {
+  return content.map((block) => block.type === "tool_use" ? { ...block, caller: { type: "direct" } } : block);
+}
+
+function replayContentHash(serialized: string): string {
+  return createHash("sha256").update(serialized).digest("hex");
+}
+
 function assistantContent(message: AssistantMessage): NativeContentBlock[] {
+  // Older Claude Code versions emit a placeholder that they themselves drop
+  // on replay. Drop it before grouping the user messages on either side.
+  if (message.provider === "claude-code" && message.content.length === 1 &&
+      message.content[0]?.type === "text" && message.content[0].text.trim() === "(no content)") return [];
   const carrier = replayCarrier(message);
-  if (carrier && projectionsEqual(assistantProjection(message), carrier.projection)) {
+  if (carrier?.version === 2) {
+    const canonical = canonicalAssistantContent(message);
+    const content = carrier.directCaller ? withDirectCaller(canonical) : canonical;
+    if (replayContentHash(JSON.stringify(content)) === carrier.contentHash) return content;
+  } else if (carrier && projectionsEqual(assistantProjection(message), carrier.projection)) {
     return clone(carrier.message.content);
   }
 
-  // A changed projection must not restore stale signed thinking. For messages
+  // A changed history must not restore stale signed thinking. For messages
   // produced by this provider without a carrier (for example an old session),
   // canonical signed blocks are still the best available replay.
   if (carrier) {
@@ -277,7 +339,6 @@ export function prepareFrames(messages: Message[]): NativeFrame[] {
 
     let role: "user" | "assistant";
     let blocks: unknown[];
-    let model: string | undefined;
 
     if (message.role === "user") {
       role = "user";
@@ -285,9 +346,6 @@ export function prepareFrames(messages: Message[]): NativeFrame[] {
     } else if (message.role === "assistant") {
       role = "assistant";
       blocks = assistantContent(message);
-      // Claude Code strips signed thinking from replayed turns whose model it can't confirm.
-      // Prefer the model that answered: aliases like "default" can't be confirmed and may move.
-      model = message.responseModel ?? message.model;
     } else {
       role = "user";
       blocks = [
@@ -303,9 +361,19 @@ export function prepareFrames(messages: Message[]): NativeFrame[] {
     if (blocks.length === 0) continue;
     const previous = frames.at(-1);
     if (role === "user" && previous?.type === "user") {
+      const last = previous.message.content.at(-1) as { type?: string } | undefined;
+      const first = blocks[0] as { type: string; text?: string };
+      if (last?.type === "text" && first.type === "text" && first.text && !/^\s/u.test(first.text)) {
+        blocks[0] = { ...first, text: `\n\n${first.text}` };
+      }
       previous.message.content.push(...blocks);
     } else {
-      frames.push({ type: role, message: { role, content: blocks, ...(model && { model }) } });
+      const carrier = message.role === "assistant" ? replayCarrier(message) : undefined;
+      const capturedModel = carrier?.version === 1 ? carrier.message.model : carrier?.model;
+      const model = message.role === "assistant" && message.provider === "claude-code"
+        ? (typeof capturedModel === "string" && capturedModel ? capturedModel : (message.responseModel ?? message.model))
+        : undefined;
+      frames.push({ type: role, message: { role, content: blocks, ...(model ? { model } : {}) } });
     }
   }
 
@@ -346,14 +414,147 @@ function withoutNullVariant(schema: unknown): unknown {
   return output;
 }
 
-export function normalizeInputSchema(schema: unknown): Record<string, unknown> {
-  const normalized = withoutNullVariant(schema) as Record<string, unknown>;
-  for (const key of ["oneOf", "allOf", "anyOf"]) delete normalized[key];
-  if (!normalized.type) normalized.type = "object";
-  if (normalized.type === "object" && (!normalized.properties || typeof normalized.properties !== "object")) {
-    normalized.properties = {};
+const ROOT_COMBINATORS = ["anyOf", "oneOf", "allOf"] as const;
+/** Bounds recursion through nested combinators and recursive `$defs`. */
+const MAX_SCHEMA_DEPTH = 8;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function resolveLocalRef(branch: unknown, root: Record<string, unknown>): unknown {
+  if (!isRecord(branch) || typeof branch.$ref !== "string") return branch;
+  const match = /^#\/((?:\$defs|definitions))\/([^/]+)$/u.exec(branch.$ref);
+  const defs = match ? root[match[1]!] : undefined;
+  const target = match && isRecord(defs) ? defs[match[2]!] : undefined;
+  return isRecord(target) ? target : branch;
+}
+
+/** Name a branch by its parameters, following nested combinators and `$ref`s. */
+function branchGroup(branch: unknown, root: Record<string, unknown>, depth = 0): string | null {
+  const source = resolveLocalRef(branch, root);
+  if (!isRecord(source) || depth > MAX_SCHEMA_DEPTH) return null;
+  const { required, properties } = source;
+  if (Array.isArray(required) && required.length > 0 && required.every((key) => typeof key === "string")) {
+    return required.join(", ");
   }
-  return normalized;
+  const keys = isRecord(properties) ? Object.keys(properties) : [];
+  if (keys.length > 0) return keys.join(", ");
+  const nested: string[] = [];
+  for (const key of ROOT_COMBINATORS) {
+    const branches = source[key];
+    if (!Array.isArray(branches)) continue;
+    for (const item of branches) {
+      const group = branchGroup(item, root, depth + 1);
+      if (group) nested.push(group);
+    }
+  }
+  return nested.length > 0 ? nested.join(" | ") : null;
+}
+
+function combinatorNote(
+  combinators: readonly (typeof ROOT_COMBINATORS)[number][],
+  branchesOf: (key: string) => unknown[],
+  root: Record<string, unknown>,
+): string {
+  if (!combinators.includes("anyOf") && !combinators.includes("oneOf")) {
+    return "Input constraint: all listed parameters apply together (flattened from a JSON Schema allOf).";
+  }
+  const key = combinators.includes("oneOf") ? "oneOf" : "anyOf";
+  const rule =
+    key === "oneOf"
+      ? "Provide parameters for exactly one of"
+      : "Provide parameters for at least one of";
+  const groups = [...new Set(branchesOf(key).map((branch) => branchGroup(branch, root)).filter((group) => group !== null))];
+  if (groups.length === 0) {
+    return `Input constraint: ${rule} the documented parameter groups (flattened from a JSON Schema ${key}).`;
+  }
+  return `Input constraint: ${rule}: ${groups.map((group) => `(${group})`).join(" or ")}.`;
+}
+
+/**
+ * Claude Code drops tools whose root schema has anyOf/oneOf/allOf. Flatten
+ * those branches into one object schema the way Claude Code's own normalizer
+ * does, and return a note we append to the description so the model still sees
+ * the constraint. Nested combinators stay intact.
+ */
+function flattenRootCombinators(schema: Record<string, unknown>): {
+  schema: Record<string, unknown>;
+  note?: string;
+} {
+  const combinators = ROOT_COMBINATORS.filter((key) => key in schema);
+  if (combinators.length === 0) return { schema };
+
+  const { anyOf: _anyOf, oneOf: _oneOf, allOf: _allOf, ...rest } = schema;
+  const branchesOf = (key: string) => {
+    const branches = schema[key];
+    return Array.isArray(branches)
+      ? branches.map((branch) => resolveLocalRef(branch, schema))
+      : [];
+  };
+  const properties: Record<string, unknown> = {};
+  const required: string[] = [];
+  const visited = new Set<unknown>();
+
+  /**
+   * Collect every parameter a branch can carry. A branch is often itself a
+   * combinator, or a `$ref` to a definition that wraps one, so this recurses
+   * instead of reading only the branch's own `properties`: reading one level
+   * dropped those parameters from the declared schema while the note still
+   * promised them.
+   *
+   * `conjunctive` separates `allOf` (every branch applies, so its `required`
+   * holds) from `anyOf`/`oneOf` (one branch is chosen, so only parameters are
+   * shareable).
+   */
+  const harvest = (source: unknown, conjunctive: boolean, depth = 0): void => {
+    const branch = resolveLocalRef(source, schema);
+    if (!isRecord(branch) || depth > MAX_SCHEMA_DEPTH || visited.has(branch)) return;
+    visited.add(branch);
+    if (isRecord(branch.properties)) {
+      for (const [key, value] of Object.entries(branch.properties)) {
+        if (!(key in properties)) properties[key] = value;
+      }
+    }
+    if (conjunctive && Array.isArray(branch.required)) {
+      for (const key of branch.required) {
+        if (typeof key === "string" && !required.includes(key)) required.push(key);
+      }
+    }
+    for (const key of ROOT_COMBINATORS) {
+      const branches = branch[key];
+      if (!Array.isArray(branches)) continue;
+      for (const nested of branches) harvest(nested, conjunctive && key === "allOf", depth + 1);
+    }
+  };
+
+  harvest(schema, true);
+
+  const flat: Record<string, unknown> = { ...rest, type: "object", properties };
+  if (required.length > 0) flat.required = required;
+  else delete flat.required;
+  return { schema: flat, note: combinatorNote(combinators, branchesOf, schema) };
+}
+
+export function normalizeToolSchema(schema: unknown): {
+  schema: Record<string, unknown>;
+  note?: string;
+} {
+  const normalized = withoutNullVariant(schema) as Record<string, unknown>;
+  const { schema: flattened, note } = flattenRootCombinators(normalized);
+  const output = { ...flattened };
+  if (!output.type) output.type = "object";
+  if (
+    output.type === "object" &&
+    (!output.properties || typeof output.properties !== "object" || Array.isArray(output.properties))
+  ) {
+    output.properties = {};
+  }
+  return { schema: output, ...(note ? { note } : {}) };
+}
+
+export function normalizeInputSchema(schema: unknown): Record<string, unknown> {
+  return normalizeToolSchema(schema).schema;
 }
 
 export interface ToolManifestEntry {
@@ -376,11 +577,12 @@ export function prepareTools(tools: Tool[]): {
     const wireName = wireToolName(tool.name);
     if (piNames.has(wireName)) throw new Error(`Duplicate Claude Code tool name: ${wireName}`);
     piNames.set(wireName, tool.name);
-    const schema = normalizeInputSchema(tool.parameters);
-    manifest.push({ name: wireName, description: tool.description, inputSchema: schema });
+    const { schema, note } = normalizeToolSchema(tool.parameters);
+    const description = [note, tool.description].filter(Boolean).join("\n\n");
+    manifest.push({ name: wireName, description, inputSchema: schema });
     nativeTools.push({
       name: `${TOOL_PREFIX}${wireName}`,
-      description: tool.description,
+      description,
       input_schema: schema,
     });
   }
@@ -460,16 +662,17 @@ export function buildExtraBody(
   modelId: string,
   nativeTools: Array<Record<string, unknown>>,
   options?: SimpleStreamOptions,
+  catalog = defaultCatalog,
 ): Record<string, unknown> {
   const body: Record<string, unknown> = { tools: nativeTools };
   if (options?.maxTokens !== undefined) body.max_tokens = options.maxTokens;
 
   if (options?.reasoning) {
-    if (supportsAdaptiveThinking(modelId)) body.thinking = { type: "adaptive", display: "summarized" };
+    if (catalog.supportsAdaptiveThinking(modelId)) body.thinking = { type: "adaptive", display: "summarized" };
     body.output_config = {
       effort: options.reasoning === "minimal" ? "low" : options.reasoning,
     };
-  } else if (!supportsDisabledThinking(modelId)) {
+  } else if (!catalog.supportsDisabledThinking(modelId)) {
     // Models such as Opus 5.5 reject `disabled`; use the lowest adaptive effort instead.
     body.thinking = { type: "adaptive" };
     body.output_config = { effort: "low" };
@@ -486,16 +689,21 @@ export function makeReplayDiagnostic(
   output: AssistantMessage,
   initialSystemMessages?: unknown[],
 ) {
-  return {
-    type: NATIVE_REPLAY_DIAGNOSTIC,
-    timestamp: Date.now(),
-    details: {
-      carrier: {
-        version: 1,
-        message: clone(message),
-        projection: assistantProjection(output),
-        ...(initialSystemMessages ? { initialSystemMessages: clone(initialSystemMessages) } : {}),
-      },
-    },
-  };
+  const canonical = canonicalAssistantContent(output);
+  const serialized = JSON.stringify(message.content);
+  const plain = JSON.stringify(canonical) === serialized;
+  const directCaller = !plain && JSON.stringify(withDirectCaller(canonical)) === serialized;
+  const snapshot = initialSystemMessages ? { initialSystemMessages: clone(initialSystemMessages) } : {};
+  // Use only exact wire representations. Unknown fields, byte/order changes,
+  // and mixed caller variants retain the full native data in the v1 carrier.
+  const carrier: ReplayCarrier = plain || directCaller
+    ? {
+        version: 2,
+        contentHash: replayContentHash(serialized),
+        ...(directCaller ? { directCaller: true } : {}),
+        ...(typeof message.model === "string" ? { model: message.model } : {}),
+        ...snapshot,
+      }
+    : { version: 1, message: clone(message), projection: assistantProjection(output), ...snapshot };
+  return { type: NATIVE_REPLAY_DIAGNOSTIC, timestamp: Date.now(), details: { carrier } };
 }

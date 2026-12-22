@@ -7,9 +7,11 @@ import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
 import { spawn, type ChildProcess } from "node:child_process";
 import { registerSessionResourceCleanup } from "@earendil-works/pi-ai";
+import { FrameTooLargeError, readFrames, startAgentProcess, type AgentProcess } from "@juanbenjumea/pi-agent-runtime";
 import { TurnRelay } from "./turn-relay.ts";
-import { usageCreditsAllowed, usageCreditsChargeError, type RateLimitInfo } from "./billing.ts";
+import { chargedToUsageCredits, quotaExceededError, usageCreditsAllowed, usageCreditsChargeError, type RateLimitInfo } from "./billing.ts";
 import { envFlagEnabled } from "./env.ts";
+import { flushTraces, requestTrace, usageSummary } from "./trace.ts";
 import type { DiscoveredClaudeModel } from "./model-catalog.ts";
 import type {
   AnthropicStreamEvent,
@@ -39,7 +41,8 @@ export interface ClaudeStatus {
   command?: string;
   /**
    * Set when `claude auth status` could not be spawned, exited without a JSON
-   * payload, or returned unparsable JSON. A genuine logout leaves this unset.
+   * payload, returned unparsable JSON, or returned JSON without a boolean
+   * loggedIn. A genuine logout leaves this unset.
    */
   diagnostic?: boolean;
 }
@@ -56,6 +59,14 @@ export interface RunClaudeInput {
   timeoutMs?: number;
   env?: Record<string, string | undefined>;
   upstreamUrl?: string;
+  /**
+   * Request headers Pi assembled for this turn (after extensions' before_provider_headers). The relay forwards
+   * only the `x-` metadata headers among them, so a local gateway on the upstream path can identify the Pi session;
+   * Claude Code's own authentication and API headers always win.
+   */
+  headers?: Record<string, string | null | undefined>;
+  /** Called as soon as Claude Code reports a rate-limit window update. */
+  onRateLimit?: (info: RateLimitInfo) => void;
   /** Native system messages Claude Code injected immediately after that user message. */
   initialSystemMessages?: unknown[];
   /** Pi system/tool deltas to restore at their historical assistant boundaries. */
@@ -183,10 +194,19 @@ export async function captureProcess(
 
   const abort = () => killProcessTree(child);
   signal?.addEventListener("abort", abort, { once: true });
-  const timer = setTimeout(abort, timeoutMs);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    abort();
+  }, timeoutMs);
   try {
-    const code = await childExit(child);
+    const code = await childExit(child).catch((error: unknown) => {
+      signal?.throwIfAborted();
+      if (timedOut) throw new Error(`timed out after ${timeoutMs}ms`);
+      throw error;
+    });
     signal?.throwIfAborted();
+    if (timedOut) throw new Error(`timed out after ${timeoutMs}ms`);
     return { code, stdout, stderr };
   } finally {
     clearTimeout(timer);
@@ -220,6 +240,7 @@ function statusPayload(stdout: string): Record<string, unknown> | undefined {
 export async function getClaudeStatus(
   envInput: Record<string, string | undefined> = process.env,
   signal?: AbortSignal,
+  timeoutMs = 20_000,
 ): Promise<ClaudeStatus> {
   const env = claudeEnvironment(envInput);
   const command = await resolveClaudeExecutable(env);
@@ -227,7 +248,7 @@ export async function getClaudeStatus(
 
   let result: { code: number; stdout: string; stderr: string };
   try {
-    result = await captureProcess(command, ["auth", "status"], env, signal);
+    result = await captureProcess(command, ["auth", "status"], env, signal, timeoutMs);
   } catch (error) {
     if (signal?.aborted) throw error;
     const message = error instanceof Error ? error.message : String(error);
@@ -255,8 +276,20 @@ export async function getClaudeStatus(
     };
   }
 
+  if (typeof payload.loggedIn !== "boolean") {
+    // The JSON may contain account details, so do not echo it in the diagnostic.
+    return {
+      available: true,
+      loggedIn: false,
+      subscription: false,
+      command,
+      diagnostic: true,
+      detail: `Claude Code status check failed (exit ${result.code}): unexpected auth status output (no boolean loggedIn field)`,
+    };
+  }
+
   // Claude Code reports a logout as JSON with `loggedIn: false`, sometimes with
-  // a non-zero exit code. Only a JSON payload is authoritative for login state.
+  // a non-zero exit code. Only a boolean loggedIn field is authoritative for login state.
   const loggedIn = payload.loggedIn === true;
   const plan = typeof payload.subscriptionType === "string" ? payload.subscriptionType : undefined;
   return {
@@ -271,6 +304,21 @@ export async function getClaudeStatus(
 }
 
 const READY_STATUS_TTL_MS = 60_000;
+/**
+ * Identifies the Claude Code installation and account a status check applies to:
+ * everything that changes which executable runs or which login it reads.
+ */
+export function claudeStatusKey(envInput: Record<string, string | undefined>): string {
+  const env = claudeEnvironment(envInput);
+  return JSON.stringify([
+    configuredCommand(env),
+    envValue(env, "PATH"),
+    envValue(env, "HOME") ?? envValue(env, "USERPROFILE"),
+    env.CLAUDE_CONFIG_DIR,
+    envValue(env, POWERSHELL_ENV),
+  ]);
+}
+
 const readyStatusCache = new Map<string, { command: string; expires: number }>();
 
 /**
@@ -283,13 +331,7 @@ async function readyClaudeCommand(
   signal?: AbortSignal,
 ): Promise<string> {
   const env = claudeEnvironment(envInput);
-  const key = JSON.stringify([
-    configuredCommand(env),
-    envValue(env, "PATH"),
-    envValue(env, "HOME") ?? envValue(env, "USERPROFILE"),
-    env.CLAUDE_CONFIG_DIR,
-    envValue(env, POWERSHELL_ENV),
-  ]);
+  const key = claudeStatusKey(env);
   const cached = readyStatusCache.get(key);
   if (cached && cached.expires > Date.now()) return cached.command;
 
@@ -433,18 +475,23 @@ function powershellLiteral(value: string): string {
   return `'${value.replace(/'/gu, "''")}'`;
 }
 
-/**
- * Launch a configured `.ps1` Claude Code command through a noninteractive
- * PowerShell. The script text travels as `-EncodedCommand` so the Windows
- * command line parser never sees the scripts' arguments.
- */
-function spawnPowerShellScript(
-  command: string,
-  args: string[],
-  options: Parameters<typeof spawn>[2],
-): ChildProcess {
-  const shell = resolvePowerShell(options?.env ?? process.env);
-  // `-Command` collapses a script's exit code to 0 or 1, so forward it explicitly.
+interface CommandInvocation {
+  command: string;
+  args: string[];
+  windowsVerbatimArguments?: true;
+}
+
+/** Resolve vendor-configured Windows shims without delegating quoting to a shell. */
+function commandInvocation(command: string, args: string[], env: NodeJS.ProcessEnv): CommandInvocation {
+  if (process.platform !== "win32") return { command, args };
+  if (/\.(?:cmd|bat)$/iu.test(command)) {
+    const comspec = envValue(env, "COMSPEC") || process.env.COMSPEC || "cmd.exe";
+    const line = `"${[escapeCmdCommand(command), ...args.map(escapeCmdArgument)].join(" ")}"`;
+    return { command: comspec, args: ["/d", "/s", "/c", line], windowsVerbatimArguments: true };
+  }
+  if (!/\.ps1$/iu.test(command)) return { command, args };
+
+  // -EncodedCommand avoids Windows argument reparsing; preserve the script exit code.
   const script = [
     [`& ${powershellLiteral(command)}`, ...args.map(powershellLiteral)].join(" "),
     "$ok = $?",
@@ -452,31 +499,19 @@ function spawnPowerShellScript(
     "if (-not $ok) { exit 1 }",
   ].join("; ");
   const encoded = Buffer.from(script, "utf16le").toString("base64");
-  return spawn(
-    shell,
-    ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
-    options,
-  );
+  return {
+    command: resolvePowerShell(env),
+    args: ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+  };
 }
 
-/**
- * Spawn Claude Code. `.cmd`/`.bat` shims need a cmd.exe command line that is
- * escaped once and passed verbatim; `.ps1` needs a PowerShell host. Native
- * executables (and every POSIX command) are spawned directly.
- */
-export function spawnCommand(
-  command: string,
-  args: string[],
-  options: Parameters<typeof spawn>[2],
-): ChildProcess {
-  if (process.platform !== "win32") return spawn(command, args, options);
-  if (/\.(?:cmd|bat)$/iu.test(command)) {
-    const comspec = envValue(options?.env ?? {}, "COMSPEC") || process.env.COMSPEC || "cmd.exe";
-    const line = `"${[escapeCmdCommand(command), ...args.map(escapeCmdArgument)].join(" ")}"`;
-    return spawn(comspec, ["/d", "/s", "/c", line], { ...options, windowsVerbatimArguments: true });
-  }
-  if (/\.ps1$/iu.test(command)) return spawnPowerShellScript(command, args, options);
-  return spawn(command, args, options);
+/** Status and discovery still own their native capture and launch. */
+export function spawnCommand(command: string, args: string[], options: Parameters<typeof spawn>[2]): ChildProcess {
+  const invocation = commandInvocation(command, args, options?.env ?? process.env);
+  return spawn(invocation.command, invocation.args, {
+    ...options,
+    ...(invocation.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+  });
 }
 
 function childExit(child: ChildProcess): Promise<number> {
@@ -489,8 +524,8 @@ function childExit(child: ChildProcess): Promise<number> {
   });
 }
 
-export function killProcessTree(child: ChildProcess): void {
-  if (child.exitCode !== null || child.pid === undefined) return;
+export function killProcessTree(child: ChildProcess, signal: NodeJS.Signals = "SIGKILL"): void {
+  if (child.exitCode !== null || child.signalCode !== null || child.pid === undefined) return;
   if (process.platform === "win32") {
     const killer = spawn("taskkill", ["/F", "/T", "/PID", String(child.pid)], {
       stdio: "ignore",
@@ -500,14 +535,33 @@ export function killProcessTree(child: ChildProcess): void {
     return;
   }
   try {
-    process.kill(-child.pid, "SIGKILL");
+    process.kill(-child.pid, signal);
   } catch {
     try {
-      child.kill("SIGKILL");
+      child.kill(signal);
     } catch {
       // It exited between the checks.
     }
   }
+}
+
+// Claude Code flushes its OTEL logs/metrics on SIGTERM (about 1-2 s); SIGKILL
+// drops everything buffered since the last export interval. The shared runtime
+// spends one cooperative budget on the EOF wait and another on the SIGTERM wait,
+// so the budget is sized for the flush rather than for a total shutdown time.
+const CLAUDE_COOPERATIVE_GRACE_MS = 2_000;
+
+/** Resolve with a promise's value, or `undefined` when it does not settle in time. */
+function within<T>(promise: Promise<T>, ms: number): Promise<T | undefined> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(undefined), ms);
+    timer.unref?.();
+    const settle = (value: T | undefined) => {
+      clearTimeout(timer);
+      resolve(value);
+    };
+    promise.then(settle, () => settle(undefined));
+  });
 }
 
 class AsyncQueue<T> {
@@ -570,12 +624,55 @@ function conflictingEnvironment(env: Record<string, string>): string[] {
   return conflicts;
 }
 
+/**
+ * Upstream the turn relay forwards to: an explicit input wins, then
+ * PI_CLAUDE_CODE_UPSTREAM_URL (for a local gateway such as a
+ * context-compression proxy), then Anthropic. TurnRelay still accepts only
+ * HTTPS or loopback HTTP.
+ */
+function upstreamUrlFor(input: RunClaudeInput, env: Record<string, string>): string {
+  return input.upstreamUrl ?? envValue(env, "PI_CLAUDE_CODE_UPSTREAM_URL") ?? "https://api.anthropic.com";
+}
+
+/**
+ * Environment markers Claude Code sets on its own child processes. When Pi
+ * itself was started from inside a Claude Code session, they describe that
+ * outer session, not the worker we are launching.
+ */
+const PARENT_CLAUDE_SESSION_ENV = new Set([
+  "CLAUDECODE",
+  "CLAUDE_CODE_CHILD_SESSION",
+  "CLAUDE_CODE_SESSION_ID",
+  "CLAUDE_CODE_SESSION_ATTENDED",
+  "CLAUDE_PID",
+  "CLAUDE_EFFORT",
+  "TRACEPARENT",
+  "CLAUDE_CODE_INVOKED_SKILLS",
+  "CLAUDE_ENV_FILE",
+  "CLAUDE_CODE_ENTRYPOINT",
+  "CLAUDE_AGENT_SDK_VERSION",
+  "CLAUDE_CODE_EXECPATH",
+  "CLAUDE_CODE_SSE_PORT",
+  "CLAUDE_CODE_MESSAGING_SOCKET",
+  "CLAUDE_CODE_MESSAGING_TOKEN",
+]);
+
+function inheritedEnvironment(): Record<string, string | undefined> {
+  const parent = { ...process.env };
+  if (!envValue(parent, "CLAUDECODE")) return parent;
+  for (const key of Object.keys(parent)) {
+    const marker = process.platform === "win32" ? key.toUpperCase() : key;
+    if (PARENT_CLAUDE_SESSION_ENV.has(marker)) delete parent[key];
+  }
+  return parent;
+}
+
 function processEnvironment(
   input: Record<string, string | undefined> | undefined,
   extraBody: Record<string, unknown>,
   purpose: "request" | "discovery" = "request",
 ): Record<string, string> {
-  const env = claudeEnvironment({ ...process.env, ...input });
+  const env = claudeEnvironment({ ...inheritedEnvironment(), ...input });
   const conflicts = conflictingEnvironment(env);
   if (conflicts.length) {
     throw new Error(`Claude Code subscription provider refuses conflicting auth/backend overrides: ${conflicts.join(", ")}`);
@@ -583,11 +680,15 @@ function processEnvironment(
   delete env.CLAUDE_CODE_EXTRA_BODY;
   Object.assign(env, {
     CLAUDE_CODE_ENTRYPOINT: "pi-agent",
+    ENABLE_CLAUDEAI_MCP_SERVERS: "0",
     ENABLE_TOOL_SEARCH: "false",
+    CLAUDE_CODE_ELEGANT_MEADOW: "0",
+    CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH: "16384",
     DISABLE_AUTOUPDATER: "1",
     DISABLE_FEEDBACK_COMMAND: "1",
     CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL: "1",
     CLAUDE_CODE_DISABLE_FILE_MENTIONS: "1",
+    CLAUDE_CODE_DISABLE_ATTACHMENTS: "1",
     // Claude Code would add these as reminders to user messages and tool
     // results. The relay also strips anything else it adds there.
     CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
@@ -596,6 +697,7 @@ function processEnvironment(
     DISABLE_AUTO_COMPACT: "1",
     DISABLE_COMPACT: "1",
     CLAUDE_CODE_TOTAL_TOKENS_REMINDER: "off",
+    CLAUDE_CODE_SILENT_TURN_REMINDER: "off",
     DISABLE_ERROR_REPORTING: "1",
   });
   // These flags also disable the feature flags that unlock Claude Code's served
@@ -608,25 +710,6 @@ function processEnvironment(
   if (typeof extraBody.max_tokens === "number") env.CLAUDE_CODE_MAX_OUTPUT_TOKENS = String(extraBody.max_tokens);
   return env;
 }
-
-/** Writes a frame stamped with a fresh uuid, which Claude Code echoes back on that frame's result. */
-async function writeFrame(child: ChildProcess, frame: NativeFrame): Promise<string> {
-  if (!child.stdin?.writable) throw new Error("Claude Code stdin closed during history replay");
-  const uuid = randomUUID();
-  if (!child.stdin.write(`${JSON.stringify({ ...frame, uuid })}\n`)) {
-    await new Promise<void>((resolve, reject) => {
-      child.stdin!.once("drain", resolve);
-      child.stdin!.once("error", reject);
-    });
-  }
-  return uuid;
-}
-
-/**
- * Anthropic error types that stand for a server-side failure (HTTP 500 and 529).
- * Sent as an error event inside a 200 stream, they are as transient as the status.
- */
-const SERVER_STREAM_ERROR_TYPES = new Set(["api_error", "overloaded_error"]);
 
 /** True when the result names user messages and this turn's frame is not one of them. */
 function resultIsForAnotherMessage(result: NativeResult, uuid: string): boolean {
@@ -656,6 +739,7 @@ function withoutCacheControl(value: unknown): unknown {
 interface NativeRequestMessage {
   role?: string;
   content?: unknown;
+  output_config?: unknown;
 }
 
 function requestMessages(body: Buffer | undefined): NativeRequestMessage[] | undefined {
@@ -764,7 +848,7 @@ function isBlock(value: unknown): value is ContentBlock {
 }
 
 /** Claude Code's note after an image it downscaled, mapping coordinates to the original. */
-function isImageScaleNote(block: unknown): boolean {
+function isImageScaleNote(block: unknown): block is ContentBlock & { text: string } {
   return (
     isBlock(block) &&
     block.type === "text" &&
@@ -773,18 +857,18 @@ function isImageScaleNote(block: unknown): boolean {
   );
 }
 
-/** Claude Code's note in place of an image it removed to keep the request under its media limits. */
-function isMediaRemovedNote(block: unknown): boolean {
-  return (
-    isBlock(block) &&
-    block.type === "text" &&
-    typeof block.text === "string" &&
-    block.text.startsWith("[media removed: request limit.")
-  );
+function isMediaRemovedNote(block: unknown): block is ContentBlock & { text: string } {
+  return isBlock(block) && block.type === "text" && typeof block.text === "string" &&
+    block.text.startsWith("[media removed: request limit.");
 }
 
-function countImages(blocks: unknown[]): number {
-  return blocks.filter((block) => isBlock(block) && block.type === "image").length;
+function isImageBlock(block: unknown): block is ContentBlock {
+  return isBlock(block) && block.type === "image";
+}
+
+function imageBytes(block: ContentBlock): string | undefined {
+  const source = block.source;
+  return isBlock(source) && typeof source.data === "string" ? source.data : undefined;
 }
 
 /**
@@ -793,24 +877,39 @@ function countImages(blocks: unknown[]): number {
  * appends them to tool-result text; none of that is Pi history. Canonical
  * blocks are matched in order to Claude Code's blocks by type, and anything
  * Claude Code added is dropped. Images are the exception: Claude Code may
- * downscale them and add a coordinate note, so its copies are kept. In a long
- * session it also removes the oldest images to fit its media limits; those
- * stay removed (sending them back would only hit the same limit), along with
- * the note Claude Code leaves in their place.
+ * downscale them and add a coordinate note, so its copies are kept. It can
+ * also prune the oldest images to fit its media limit; those stay removed
+ * (sending them back would only hit the same limit), along with the note
+ * Claude Code leaves in their place.
  */
 function alignCanonicalContent(canonical: unknown[], wire: unknown[], where: string): unknown[] {
   const output: unknown[] = [];
   let cursor = 0;
-  // Claude Code removes oldest first, so the missing images are the leading ones.
-  let removedImages = Math.max(0, countImages(canonical) - countImages(wire));
-  for (const [blockIndex, block] of canonical.entries()) {
+  const canonicalImages = canonical.filter(isImageBlock);
+  const wireImages = wire.filter(isImageBlock);
+  const missingImages = canonicalImages.length - wireImages.length;
+  if (missingImages > 0) {
+    // Claude Code prunes the oldest first. When bytes survived unchanged, use
+    // them to reject a contradictory order rather than moving the image earlier/later.
+    const retained = new Set(canonicalImages.slice(missingImages).map(imageBytes));
+    const pruned = new Set(canonicalImages.slice(0, missingImages).map(imageBytes));
+    if (wireImages.some((block) => {
+      const bytes = imageBytes(block);
+      return bytes !== undefined && pruned.has(bytes) && !retained.has(bytes);
+    })) throw new Error(`Claude Code request lost images outside the oldest-first order in ${where}`);
+  }
+  let remainingPruned = missingImages;
+  for (const [position, block] of canonical.entries()) {
     if (!isBlock(block)) throw new Error(`Claude Code request has an invalid canonical block in ${where}`);
-    if (block.type === "image" && removedImages > 0) {
-      removedImages -= 1;
-      const note = wire.findIndex((candidate, position) => position >= cursor && isMediaRemovedNote(candidate));
-      if (note >= 0) {
-        output.push(withoutCacheControl(wire[note]));
-        cursor = note + 1;
+    if (block.type === "image" && remainingPruned > 0) {
+      remainingPruned--;
+      const note = wire[cursor];
+      const next = canonical[position + 1];
+      // Do not search ahead for a note: it may belong to a later block, on
+      // the other side of a Pi text block or another tool result.
+      if (isMediaRemovedNote(note) && !(isBlock(next) && next.type === "text" && next.text === note.text)) {
+        output.push(withoutCacheControl(note));
+        cursor++;
       }
       continue;
     }
@@ -819,6 +918,7 @@ function alignCanonicalContent(canonical: unknown[], wire: unknown[], where: str
         position >= cursor &&
         isBlock(candidate) &&
         candidate.type === block.type &&
+        (missingImages <= 0 || !isMediaRemovedNote(candidate) || candidate.text === block.text) &&
         (block.type !== "tool_result" || candidate.tool_use_id === block.tool_use_id),
     );
     if (index < 0) throw new Error(`Claude Code request lost a ${String(block.type)} block in ${where}`);
@@ -827,9 +927,10 @@ function alignCanonicalContent(canonical: unknown[], wire: unknown[], where: str
 
     if (block.type === "image") {
       output.push(withoutCacheControl(native));
-      // Pi writes its own note after images it resized; that note is canonical
-      // and is matched as ordinary text below, not taken as Claude Code's.
-      if (isImageScaleNote(wire[cursor]) && !isImageScaleNote(canonical[blockIndex + 1])) {
+      const next = canonical[position + 1];
+      const note = wire[cursor];
+      // An identical note belongs to Pi's next block, not to the image.
+      if (isImageScaleNote(note) && !(isBlock(next) && next.type === "text" && next.text === note.text)) {
         output.push(withoutCacheControl(wire[cursor++]));
       }
     } else if (block.type === "tool_result" && Array.isArray(block.content) && Array.isArray(native.content)) {
@@ -838,7 +939,11 @@ function alignCanonicalContent(canonical: unknown[], wire: unknown[], where: str
       output.push(structuredClone(block));
     }
   }
-  return output;
+  // An image-only user message can lose every block. Keep its replay
+  // boundary without sending an empty content array or restoring the media.
+  return !output.length && missingImages > 0
+    ? [{ type: "text", text: "[Image removed to fit the request's media limit.]" }]
+    : output;
 }
 
 /** Replace every native user message's content with Pi's canonical content for it. */
@@ -847,7 +952,8 @@ function restoreCanonicalUserContent(messages: NativeRequestMessage[], frames: N
   const native = messages.filter((message) => message.role === "user");
   if (native.length !== canonical.length) {
     throw new Error(
-      `Claude Code request has ${native.length} user messages where Pi's history has ${canonical.length}`,
+      `Claude Code request has ${native.length} user messages where Pi's history has ${canonical.length}. ` +
+        "Check `claude --version` and update Claude Code if it is out of date.",
     );
   }
   native.forEach((message, index) => {
@@ -865,6 +971,33 @@ function restoreCanonicalUserContent(messages: NativeRequestMessage[], frames: N
     }
     message.content = content;
   });
+}
+
+const DATE_REMINDER = /^Today's date is \d{4}-\d{2}-\d{2}\.$/u;
+
+/** Normalize native-only date blocks before adding Pi's own system history. */
+function takeDateReminder(messages: NativeRequestMessage[]): string | undefined {
+  let end = 1;
+  while (messages[end]?.role === "system") end++;
+  const leading = messages.slice(1, end).map((message) => contentText(message.content)).join("\n");
+  let newest: string | undefined;
+  for (let index = end; index < messages.length; index++) {
+    const message = messages[index]!;
+    if (message.role !== "system") continue;
+    const blocks = typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content;
+    if (!Array.isArray(blocks)) continue;
+    const remaining = blocks.filter((block) => {
+      if (!isBlock(block) || block.type !== "text" || typeof block.text !== "string") return true;
+      const date = block.text.trim();
+      if (!DATE_REMINDER.test(date)) return true;
+      newest = date;
+      return false;
+    });
+    if (remaining.length === blocks.length) continue;
+    if (remaining.length) message.content = remaining;
+    else messages.splice(index--, 1);
+  }
+  return newest && !leading.includes(newest) ? newest : undefined;
 }
 
 function injectNativeSystemMessages(
@@ -909,6 +1042,42 @@ function normalizeLeadingSystemCache(system: unknown): void {
   }
 }
 
+const MAX_CACHE_BREAKPOINTS = 4;
+
+/**
+ * Trim to Anthropic's four-breakpoint limit, dropping the markers that cache
+ * the least.
+ *
+ * A breakpoint caches the prefix up to it, so the markers worth keeping bound
+ * the largest stable regions: the tool schemas, the newest system block, and
+ * the two most recent message boundaries. Claude Code marks its own system
+ * blocks, so a request can arrive one over the limit; trimming from the front
+ * spent the tool-schema marker first, and its miss invalidates every later
+ * prefix as well.
+ *
+ * Counts only API cache markers, not fields with the same name inside tool
+ * schemas or arguments.
+ */
+function capCacheBreakpoints(tools: unknown, system: unknown, messages: NativeRequestMessage[]): void {
+  const marked = (blocks: unknown): ContentBlock[] =>
+    Array.isArray(blocks)
+      ? blocks.filter(isBlock).filter((block) => Object.hasOwn(block, "cache_control"))
+      : [];
+  const toolMarkers = marked(tools);
+  const systemMarkers = marked(system);
+  const messageMarkers = messages.flatMap((message) => marked(message.content));
+  const excess = toolMarkers.length + systemMarkers.length + messageMarkers.length - MAX_CACHE_BREAKPOINTS;
+  if (excess <= 0) return;
+  // Lowest value first: old message boundaries, then Claude Code's extra system
+  // blocks, then the tool schemas.
+  const victims = [
+    ...messageMarkers.slice(0, Math.max(0, messageMarkers.length - 2)),
+    ...systemMarkers.slice(0, Math.max(0, systemMarkers.length - 1)),
+    ...toolMarkers.slice(0, Math.max(0, toolMarkers.length - 1)),
+  ];
+  for (const block of victims.slice(0, excess)) delete block.cache_control;
+}
+
 /** Index after the system messages that follow the first user message. */
 function leadingSystemEnd(messages: NativeRequestMessage[]): number {
   let end = 1;
@@ -947,53 +1116,6 @@ function withoutRepeatedSystemMessages(messages: NativeRequestMessage[]): Native
   });
 }
 
-const DATE_REMINDER = /^Today's date is \d{4}-\d{2}-\d{2}\.$/u;
-
-/** The text of a block that holds only Claude Code's date reminder. */
-function dateReminderText(block: unknown): string | undefined {
-  const text = isBlock(block) && block.type === "text" && typeof block.text === "string" ? block.text.trim() : "";
-
-  return DATE_REMINDER.test(text) ? text : undefined;
-}
-
-/**
- * Move Claude Code's newest date reminder to the end of the request. After the
- * date changes, the reminder no longer repeats the leading block, and a warm
- * process keeps it where its previous request ended while a fresh one appends
- * it after the newest message. At the end, after the final cache breakpoint,
- * both layouts share the prefix and the model still learns the new date.
- * Older date reminders past the leading block, and one that repeats the
- * leading block, are dropped.
- */
-function withDateReminderAtEnd(messages: NativeRequestMessage[]): NativeRequestMessage[] {
-  const leadingEnd = leadingSystemEnd(messages);
-  const dates: string[] = [];
-  const output = messages.flatMap((message, index) => {
-    const blocks = typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content;
-
-    if (index < leadingEnd || message.role !== "system" || !Array.isArray(blocks)) {
-      return [message];
-    }
-
-    const rest = blocks.filter((block) => dateReminderText(block) === undefined);
-    dates.push(...blocks.map(dateReminderText).filter((date) => date !== undefined));
-
-    if (rest.length === blocks.length) {
-      return [message];
-    }
-
-    return rest.length ? [{ ...message, content: rest }] : [];
-  });
-
-  const newest = dates.at(-1);
-
-  if (!newest || leadingSystemText(messages).includes(newest)) {
-    return output;
-  }
-
-  return [...output, { role: "system", content: newest }];
-}
-
 export function rewriteInitialRequest(
   body: Buffer,
   frames: NativeFrame[],
@@ -1003,6 +1125,7 @@ export function rewriteInitialRequest(
   const payload = JSON.parse(body.toString("utf8")) as {
     messages?: NativeRequestMessage[];
     system?: unknown;
+    tools?: unknown;
   };
   let messages = payload.messages;
   const first = messages?.[0];
@@ -1010,33 +1133,71 @@ export function rewriteInitialRequest(
   if (first?.role === "user" && typeof first.content === "string") {
     first.content = [{ type: "text", text: first.content }];
   }
-  if (first?.role !== "user" || !Array.isArray(first.content)) {
+  if (!Array.isArray(messages) || first?.role !== "user" || !Array.isArray(first.content)) {
     throw new Error("Claude Code request is missing its initial user message");
   }
-  if (messages) restoreCanonicalUserContent(messages, frames);
+  restoreCanonicalUserContent(messages, frames);
 
-  if (initialSystemMessages?.length && messages) {
+  // A first-turn capture is not a capability signal: Haiku 4.5 can emit a
+  // system reminder initially but reject that role on a plain follow-up. Restoring
+  // the capture is therefore conditional on the forwarded request carrying the role
+  // anyway: native injections introduce it, and a body that arrived with a system
+  // message keeps it, since a date reminder found here is re-appended below.
+  const restoreSystems = Boolean(initialSystemMessages?.length) &&
+    (nativeSystemInjections !== undefined || messages.some((message) => message.role === "system"));
+  if (restoreSystems && initialSystemMessages) {
     let systemEnd = 1;
     while (messages[systemEnd]?.role === "system") systemEnd += 1;
-    messages.splice(1, systemEnd - 1, ...(structuredClone(initialSystemMessages) as NativeRequestMessage[]));
-  }
-  if (messages) {
-    messages = withDateReminderAtEnd(withoutRepeatedSystemMessages(messages));
-    payload.messages = messages;
+    const restored = structuredClone(initialSystemMessages) as NativeRequestMessage[];
+    if (!nativeSystemInjections) for (const system of restored) delete system.output_config;
+    messages.splice(1, systemEnd - 1, ...restored);
+
+    const initialText = initialSystemMessages
+      .map((message) => contentText((message as NativeRequestMessage).content))
+      .join("\n");
+    while (messages.at(-1)?.role === "system") {
+      const trailingText = contentText(messages.at(-1)?.content);
+      if (!trailingText || !initialText.includes(trailingText)) break;
+      messages.pop();
+    }
   }
 
+  messages = withoutRepeatedSystemMessages(messages);
+  payload.messages = messages;
+
+  const date = takeDateReminder(messages);
   if (nativeSystemInjections) {
-    messages = injectNativeSystemMessages(messages!, nativeSystemInjections);
+    messages = injectNativeSystemMessages(messages, nativeSystemInjections);
     payload.messages = messages;
     normalizeLeadingSystemCache(payload.system);
   }
-  if (initialSystemMessages?.length || nativeSystemInjections) setReplayCacheBreakpoints(messages!);
+  if (restoreSystems || nativeSystemInjections) setReplayCacheBreakpoints(messages);
+  // A new date belongs after the cache prefix: it moves with the newest turn.
+  if (date) messages.push({ role: "system", content: date });
+  capCacheBreakpoints(payload.tools, payload.system, messages);
 
   return Buffer.from(JSON.stringify(payload));
 }
 
-const CLAUDE_PROCESS_MAX_AGE_MS = 5 * 60 * 1_000;
+/**
+ * How long an idle warm Claude Code process is kept after its last successful
+ * turn. The prompt-cache breakpoints use Anthropic's one-hour TTL, so a pause
+ * inside that window should still reuse the process and its exact continuation
+ * instead of paying a fresh spawn and full history replay.
+ */
+export const CLAUDE_PROCESS_IDLE_MS = 60 * 60 * 1_000;
+
+/** Remaining idle lifetime for a warm process last used at `lastUsed`. */
+export function claudeProcessRemainingLifetime(lastUsed: number, now = Date.now()): number {
+  return Math.max(0, CLAUDE_PROCESS_IDLE_MS - (now - lastUsed));
+}
+
 const MAX_CACHED_CLAUDE_PROCESSES = 2;
+const MAX_CLAUDE_FRAME_BYTES = 32 * 1024 * 1024;
+// Long enough for a worker that closes stdout and then exits to report its own
+// code, short enough that a wedged one cannot hold a failed turn.
+const CLAUDE_EXIT_REPORT_MS = 2_000;
+const TRANSIENT_STREAM_ERRORS = new Set(["api_error", "overloaded_error"]);
 
 interface ClaudeLaunchPlan {
   env: Record<string, string>;
@@ -1084,34 +1245,45 @@ function launchPlan(input: RunClaudeInput): ClaudeLaunchPlan {
       model: input.model,
       systemPrompt: input.systemPrompt,
       timeoutMs,
-      upstreamUrl: input.upstreamUrl ?? "https://api.anthropic.com",
+      upstreamUrl: upstreamUrlFor(input, env),
     }),
   };
 }
 
 class ClaudeProcess {
   busy = false;
-  readonly createdAt = Date.now();
-  lastUsed = this.createdAt;
+  lastUsed = Date.now();
 
   private tipHash?: string;
   private expiryTimer?: NodeJS.Timeout;
   private closed = false;
+  private closing?: Promise<void>;
   private delivered = false;
-  private stderr = "";
+
+  readonly fingerprint: string;
+  private readonly root: string;
+  private readonly child: AgentProcess;
+  private readonly relay: TurnRelay;
+  private readonly queue: AsyncQueue<NativeOutputEvent>;
+  private readonly readTask: Promise<void>;
+  private readonly timeoutMs: number;
 
   private constructor(
-    readonly fingerprint: string,
-    private readonly root: string,
-    private readonly child: ChildProcess,
-    private readonly relay: TurnRelay,
-    private readonly queue: AsyncQueue<NativeOutputEvent>,
-    private readonly readTask: Promise<void>,
-    private readonly exitOutcome: Promise<{ code?: number; error?: Error }>,
-    private readonly timeoutMs: number,
+    fingerprint: string,
+    root: string,
+    child: AgentProcess,
+    relay: TurnRelay,
+    queue: AsyncQueue<NativeOutputEvent>,
+    readTask: Promise<void>,
+    timeoutMs: number,
   ) {
-    child.stderr?.setEncoding("utf8");
-    child.stderr?.on("data", (chunk: string) => (this.stderr = (this.stderr + chunk).slice(-65_536)));
+    this.fingerprint = fingerprint;
+    this.root = root;
+    this.child = child;
+    this.relay = relay;
+    this.queue = queue;
+    this.readTask = readTask;
+    this.timeoutMs = timeoutMs;
   }
 
   static async create(input: RunClaudeInput, plan: ClaudeLaunchPlan): Promise<ClaudeProcess> {
@@ -1123,7 +1295,7 @@ class ClaudeProcess {
     const settingsPath = join(root, "settings.json");
     const systemPath = join(root, "system.md");
     const inertMcpPath = fileURLToPath(new URL("./inert-mcp.mjs", import.meta.url));
-    let child: ChildProcess | undefined;
+    let child: AgentProcess | undefined;
     let relay: TurnRelay | undefined;
 
     try {
@@ -1133,7 +1305,7 @@ class ClaudeProcess {
         writeFile(systemPath, input.systemPrompt, "utf8"),
       ]);
 
-      relay = new TurnRelay(input.upstreamUrl ?? "https://api.anthropic.com", plan.timeoutMs);
+      relay = new TurnRelay(upstreamUrlFor(input, plan.env), plan.timeoutMs);
       const env = { ...plan.env, ANTHROPIC_BASE_URL: await relay.start() };
       const mcp = {
         mcpServers: {
@@ -1172,17 +1344,19 @@ class ClaudeProcess {
         JSON.stringify(mcp),
       ];
 
-      child = spawnCommand(command, args, {
+      input.signal?.throwIfAborted();
+      const invocation = commandInvocation(command, args, env);
+      child = startAgentProcess(invocation.command, invocation.args, {
         // Claude Code tells the model its process cwd. Keep transport files
         // private while exposing Pi's real working directory to the model.
         cwd: input.cwd ?? process.cwd(),
         env,
-        detached: process.platform !== "win32",
-        windowsHide: true,
-        stdio: ["pipe", "pipe", "pipe"],
+        signal: input.signal,
+        stderrTailBytes: 65_536,
+        windowsVerbatimArguments: invocation.windowsVerbatimArguments,
       });
       const queue = new AsyncQueue<NativeOutputEvent>();
-      const reader = createInterface({ input: child.stdout!, crlfDelay: Infinity });
+      const reader = readFrames(child.stdout, { maxFrameBytes: MAX_CLAUDE_FRAME_BYTES });
       const readTask = (async () => {
         try {
           for await (const line of reader) {
@@ -1196,28 +1370,27 @@ class ClaudeProcess {
           queue.end();
         } catch (error) {
           queue.end(error instanceof Error ? error : new Error(String(error)));
+          if (error instanceof FrameTooLargeError) {
+            // Breaking stdout alone does not stop a worker, especially between turns.
+            void child?.stop({ graceful: false }).catch(() => {});
+          }
         }
       })();
-      const exitOutcome = childExit(child).then(
-        (code) => ({ code }),
-        (error: unknown) => ({ error: error instanceof Error ? error : new Error(String(error)) }),
-      );
-      return new ClaudeProcess(plan.fingerprint, root, child, relay, queue, readTask, exitOutcome, plan.timeoutMs);
+      return new ClaudeProcess(plan.fingerprint, root, child, relay, queue, readTask, plan.timeoutMs);
     } catch (error) {
       relay?.abort();
-      if (child && child.exitCode === null) killProcessTree(child);
-      await relay?.close();
+      await Promise.allSettled([child?.stop({ graceful: false }), relay?.close()]);
       await rm(root, { recursive: true, force: true });
       throw error;
     }
   }
 
   isAlive(): boolean {
-    return !this.closed && this.child.exitCode === null && !!this.child.stdin?.writable;
+    return !this.closed && this.child.writable;
   }
 
   isExpired(now = Date.now()): boolean {
-    return now - this.createdAt >= CLAUDE_PROCESS_MAX_AGE_MS;
+    return now - this.lastUsed >= CLAUDE_PROCESS_IDLE_MS;
   }
 
   canContinue(input: RunClaudeInput): boolean {
@@ -1230,12 +1403,11 @@ class ClaudeProcess {
     this.expiryTimer = undefined;
   }
 
-  /** Mark the worker idle and schedule its close for the end of its lifetime. */
+  /** Mark the worker idle and schedule its close after the cache lifetime. */
   armExpiryTimer(expire: () => void): void {
     this.clearExpiryTimer();
     this.lastUsed = Date.now();
-    const remainingLifetime = CLAUDE_PROCESS_MAX_AGE_MS - (this.lastUsed - this.createdAt);
-    this.expiryTimer = setTimeout(expire, Math.max(0, remainingLifetime));
+    this.expiryTimer = setTimeout(expire, claudeProcessRemainingLifetime(this.lastUsed));
     this.expiryTimer.unref?.();
   }
 
@@ -1255,9 +1427,52 @@ class ClaudeProcess {
     return true;
   }
 
-  /** True once the current turn streamed output or reached the upstream API. */
+  /**
+   * True once the current turn streamed output or reached the upstream API.
+   * A request that arrived but failed our rewriting was never forwarded, so
+   * nothing was shown or charged and a cold retry is still safe.
+   */
   get startedOutput(): boolean {
-    return this.delivered || this.relay.used;
+    return this.delivered || this.relay.forwarded;
+  }
+
+  /** Replay historical frames (with no final query) so a freshly spawned worker is ready for the next turn. */
+  async replayPrefix(frames: NativeFrame[], signal?: AbortSignal): Promise<void> {
+    if (!this.isAlive()) throw new Error("Claude Code process is no longer available");
+    signal?.throwIfAborted();
+    const abort = () => { void this.close(true).catch(() => {}); };
+    signal?.addEventListener("abort", abort, { once: true });
+    try {
+      await this.writeFrames(frames, signal);
+      this.tipHash = frameHistoryHash(frames);
+    } finally {
+      signal?.removeEventListener("abort", abort);
+    }
+  }
+
+  private async writeFrames(frames: NativeFrame[], signal?: AbortSignal): Promise<string | undefined> {
+    let turnUuid: string | undefined;
+    for (const frame of frames) {
+      const uuid = randomUUID();
+      const deadline = AbortSignal.timeout(this.timeoutMs);
+      const writeSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+      await this.child.write({ ...frame, uuid }, { signal: writeSignal });
+      if (frame.shouldQuery === false) {
+        for (;;) {
+          const event = await this.queue.next(signal, this.timeoutMs);
+          if (!event) throw await this.exitError("Claude Code exited before acknowledging history replay");
+          if (event.type === "result") {
+            if (event.num_turns !== 0 || event.is_error) {
+              throw new Error("Claude Code rejected zero-turn history replay");
+            }
+            break;
+          }
+        }
+      } else {
+        turnUuid = uuid;
+      }
+    }
+    return turnUuid;
   }
 
   async run(input: RunClaudeInput, continuation: boolean): Promise<RunClaudeOutput> {
@@ -1265,48 +1480,39 @@ class ClaudeProcess {
     input.signal?.throwIfAborted();
 
     let sawMessageStop = false;
+    let consumerError: { error: unknown } | undefined;
     this.delivered = false;
     const deliver = (event: AnthropicStreamEvent) => {
       this.delivered = true;
       if (event.type === "message_stop") sawMessageStop = true;
-      input.onEvent?.(event);
+      try {
+        input.onEvent?.(event);
+      } catch (error) {
+        consumerError ??= { error };
+        throw error;
+      }
     };
+    const trace = await requestTrace({ ...process.env, ...input.env });
+    const startedAt = Date.now();
     this.relay.beginTurn(
       deliver,
       (body) => rewriteInitialRequest(body, input.frames, input.initialSystemMessages, input.nativeSystemInjections),
       input.betas,
+      input.headers,
     );
 
-    const abort = () => {
-      this.relay.abort();
-      this.closeNow();
-    };
+    const abort = () => { void this.close(true).catch(() => {}); };
     input.signal?.addEventListener("abort", abort, { once: true });
     const assistants: NativeMessage[] = [];
     let result: NativeResult | undefined;
     let nativeError: string | undefined;
     let turnUuid: string | undefined;
     let rateLimit: RateLimitInfo | undefined;
+    let traceFailure: string | undefined;
 
     try {
       const frames = continuation ? input.frames.slice(-1) : input.frames;
-      for (const frame of frames) {
-        const uuid = await writeFrame(this.child, frame);
-        if (frame.shouldQuery === false) {
-          for (;;) {
-            const event = await this.queue.next(input.signal, this.timeoutMs);
-            if (!event) throw await this.exitError("Claude Code exited before acknowledging history replay");
-            if (event.type === "result") {
-              if (event.num_turns !== 0 || event.is_error) {
-                throw new Error("Claude Code rejected zero-turn history replay");
-              }
-              break;
-            }
-          }
-        } else {
-          turnUuid = uuid;
-        }
-      }
+      turnUuid = await this.writeFrames(frames, input.signal);
 
       for (;;) {
         const event = await this.queue.next(input.signal, this.timeoutMs);
@@ -1321,22 +1527,36 @@ class ClaudeProcess {
           result = event;
           break;
         } else if (event.type === "rate_limit_event") {
-          if (event.rate_limit_info && typeof event.rate_limit_info === "object") rateLimit = event.rate_limit_info;
+          if (event.rate_limit_info && typeof event.rate_limit_info === "object") {
+            rateLimit = event.rate_limit_info;
+            try {
+              input.onRateLimit?.(rateLimit);
+            } catch {}
+          }
         } else if (event.type === "stream_event" && !this.relay.used) {
           deliver(event.event);
         }
       }
       await this.relay.settled();
       input.signal?.throwIfAborted();
+      if (consumerError) throw consumerError.error;
 
       let message: NativeMessage | undefined;
       if (this.relay.used) {
-        if (this.relay.status !== 200 || !this.relay.capture.complete || !this.relay.capture.message) {
+        if (this.relay.status !== 200 || !this.relay.capture.complete || !this.relay.capture.message || this.relay.capture.error) {
           let detail = `status ${this.relay.status ?? "unknown"}, capture ${this.relay.capture.complete ? "complete" : "incomplete"}`;
           if (this.relay.failure) detail += `, relay failure ${this.relay.failure}`;
           if (this.relay.denied) detail += `, native retries denied ${this.relay.denied}`;
           const upstreamError = this.relay.errorText();
           if (upstreamError) detail += `, upstream said: ${upstreamError.slice(0, 500)}`;
+          if (this.relay.status === 429) {
+            const resetsAt = this.relay.planResetAt ?? (rateLimit?.status === "rejected" ? rateLimit.resetsAt : undefined);
+            if (typeof resetsAt === "number" && Number.isSafeInteger(resetsAt)) {
+              const waitSeconds = Math.ceil(resetsAt - Date.now() / 1000);
+              // Reject implausible timestamps, e.g. epoch milliseconds instead of seconds.
+              if (waitSeconds > 0 && waitSeconds <= 365 * 24 * 60 * 60) detail += `, retry after ${waitSeconds}s`;
+            }
+          }
           // Claude Code's native retries are off, so Pi's retry classifier is the
           // only retry left. Word transient failures so it recognizes them.
           if (this.relay.status === 200 && !this.relay.capture.complete && !upstreamError) {
@@ -1347,13 +1567,9 @@ class ClaudeProcess {
             // The connection to Anthropic failed before any response status.
             throw new Error(`Claude Code upstream connection lost before a response (${detail})`);
           }
-          const streamErrorType = this.relay.capture.errorType;
-          if (
-            (this.relay.status !== undefined && this.relay.status >= 500) ||
-            (streamErrorType !== undefined && SERVER_STREAM_ERROR_TYPES.has(streamErrorType))
-          ) {
-            // 5xx such as 529 (overloaded) are transient regardless of the body, and so
-            // is the same failure reported as an error event in a 200 stream.
+          if ((this.relay.status !== undefined && this.relay.status >= 500) ||
+              TRANSIENT_STREAM_ERRORS.has(this.relay.capture.errorType ?? "")) {
+            // 5xx such as 529 (overloaded) are transient regardless of the body.
             throw new Error(`Claude Code upstream server error (${detail})`);
           }
           throw new Error(`Incomplete Claude Code upstream response (${detail})`);
@@ -1367,8 +1583,9 @@ class ClaudeProcess {
       // Native error assistants are not collected; report their text instead of "Incomplete".
       if (!message && nativeError) throw new Error(`Claude Code API error: ${nativeError}`);
       if (!message || !sawMessageStop || !result) {
+        const detail = this.child.stderrTail().trim().slice(-500);
         throw new Error(
-          `Incomplete Claude Code response: assistant, message_stop and one result required${this.stderr ? ` (${this.stderr.trim().slice(-500)})` : ""}`,
+          `Incomplete Claude Code response: assistant, message_stop and one result required${detail ? ` (${detail})` : ""}`,
         );
       }
 
@@ -1387,7 +1604,7 @@ class ClaudeProcess {
 
       // The response is already charged at this point, but stopping here keeps
       // Pi's agent loop from issuing more requests against usage credits.
-      if (rateLimit?.isUsingOverage === true && !usageCreditsAllowed({ ...process.env, ...input.env })) {
+      if (chargedToUsageCredits(rateLimit) && !usageCreditsAllowed({ ...process.env, ...input.env })) {
         throw usageCreditsChargeError(rateLimit);
       }
 
@@ -1405,30 +1622,94 @@ class ClaudeProcess {
           input.initialSystemMessages ?? deriveInitialSystemMessages(this.relay.originalRequestBody),
         rateLimit,
       };
+    } catch (error) {
+      traceFailure = error instanceof Error ? error.message : String(error);
+      // The relay records callback throws as capture failures; preserve the original consumer error.
+      if (consumerError) {
+        traceFailure = consumerError.error instanceof Error ? consumerError.error.message : String(consumerError.error);
+        throw consumerError.error;
+      }
+      if (
+        !input.signal?.aborted &&
+        rateLimit?.status === "rejected" &&
+        !chargedToUsageCredits(rateLimit) &&
+        !(error instanceof Error && error.message.startsWith("Claude quota exceeded"))
+      ) {
+        const quotaError = quotaExceededError(rateLimit, error instanceof Error ? error.message : String(error));
+        traceFailure = quotaError.message;
+        throw quotaError;
+      }
+      throw error;
     } finally {
       input.signal?.removeEventListener("abort", abort);
+      if (trace) {
+        trace.record({
+          at: new Date().toISOString(),
+          sessionId: input.sessionId,
+          continuation,
+          durationMs: Date.now() - startedAt,
+          outcome: traceFailure === undefined ? "ok" : "error",
+          // The text can quote an upstream error body, so only its kind is kept.
+          error: traceFailure === undefined ? undefined : trace.describeError(traceFailure),
+          request: trace.describe(this.relay.originalRequestBody),
+          forwarded: trace.describe(this.relay.requestBody),
+          response: {
+            status: this.relay.status,
+            requestId: this.relay.requestId,
+            errorType: this.relay.capture.errorType,
+            complete: this.relay.capture.complete,
+            usage: usageSummary(this.relay.capture.message?.usage),
+          },
+          relay: {
+            denials: this.relay.denied,
+            upstreamFailed: this.relay.upstreamFailed,
+            planResetAt: this.relay.planResetAt,
+            failure: this.relay.failure,
+          },
+        });
+      }
       this.relay.finishTurn();
     }
   }
 
-  async close(): Promise<void> {
-    this.closeNow();
-    await Promise.allSettled([this.readTask, this.exitOutcome, this.relay.close()]);
-    await rm(this.root, { recursive: true, force: true });
-  }
-
-  private closeNow(): void {
-    if (this.closed) return;
+  close(force = false): Promise<void> {
+    if (this.closing) {
+      // A cancellation can arrive while a graceful EOF shutdown is underway.
+      if (force) void this.child.stop({ graceful: false }).catch(() => {});
+      return this.closing;
+    }
     this.closed = true;
     this.clearExpiryTimer();
     this.relay.abort();
-    if (this.child.exitCode === null) killProcessTree(this.child);
+    return this.closing = (async () => {
+      try {
+        await Promise.allSettled([
+          this.readTask,
+          // A forced stop skips both cooperative phases, so the grace only shapes
+          // an ordinary close: EOF, then SIGTERM, then SIGKILL.
+          this.child.stop({ graceful: !force, graceMs: CLAUDE_COOPERATIVE_GRACE_MS }),
+        ]);
+      } finally {
+        // The relay must close even when the child already exited: a relay left
+        // listening keeps Pi's process alive after the session ends.
+        await this.relay.close().catch(() => {});
+        await rm(this.root, { recursive: true, force: true });
+      }
+    })();
   }
 
   private async exitError(fallback: string): Promise<Error> {
-    const outcome = await this.exitOutcome;
+    // Stdout can end before the process exits, so wait briefly for the real exit.
+    // Never stop the worker from here: close() owns shutdown, and a SIGTERM sent
+    // by a diagnostic would replace the failure that ended stdout with its own
+    // signal, while dropping the exit code and stderr tail that explain it.
+    const outcome = await within(this.child.closed, CLAUDE_EXIT_REPORT_MS);
+    const detail = this.child.stderrTail().trim().slice(-500);
+    if (!outcome) {
+      return new Error(`${fallback} (no exit within ${CLAUDE_EXIT_REPORT_MS} ms${detail ? `; stderr: ${detail}` : ""})`);
+    }
     if (outcome.error) return outcome.error;
-    const detail = this.stderr.trim().slice(-500);
+    if (outcome.signal) return new Error(`${fallback} (killed by ${outcome.signal}${detail ? `; stderr: ${detail}` : ""})`);
     return new Error(`${fallback} (exit ${outcome.code ?? "unknown"}${detail ? `: ${detail}` : ""})`);
   }
 }
@@ -1440,8 +1721,70 @@ interface AcquiredProcess {
   sessionId?: string;
 }
 
+interface PendingPrewarm {
+  fingerprint: string;
+  tipHash: string;
+  createdAt: number;
+  claimed: boolean;
+  controller: AbortController;
+  promise: Promise<ClaudeProcess | undefined>;
+}
+
 const processCache = new Map<string, ClaudeProcess>();
+const prewarming = new Map<string, PendingPrewarm>();
+
+interface PendingSpawn {
+  /**
+   * Set when the session closes while its child is still booting. That close
+   * cannot reach the child, which is not in the cache yet, so the worker must
+   * not be cached when it lands: its cleanup already ran, and caching it would
+   * leave a worker and its listening relay owned by nothing.
+   */
+  cancelled: boolean;
+}
+
+/**
+ * Cold spawns in flight, by cache key. A spawn runs outside the manager lock —
+ * it probes auth, binds a relay, and starts a child — so its slot is reserved
+ * here instead of being held by the lock. At most one spawn per key exists: a
+ * request that finds its session already booting gets a one-shot worker rather
+ * than a second reservation.
+ */
+const spawning = new Map<string, PendingSpawn>();
 let managerTail: Promise<void> = Promise.resolve();
+
+/** Slots that are warm, prewarming, or about to be occupied by a booting child. */
+function retainedSlots(): number {
+  return processCache.size + prewarming.size + spawning.size;
+}
+
+function reserveSlot(key: string): PendingSpawn {
+  const pending: PendingSpawn = { cancelled: false };
+  spawning.set(key, pending);
+  return pending;
+}
+
+function releaseSlot(key: string, pending: PendingSpawn): void {
+  if (spawning.get(key) === pending) spawning.delete(key);
+}
+
+/**
+ * Make a retained slot available, evicting idle workers only when eviction can
+ * actually free one. A reservation belongs to a child that is already booting
+ * and cannot be evicted, so when reservations alone fill the cap, evicting a
+ * warm worker of another session would lose it and gain nothing.
+ */
+function claimSlot(evicted: ClaudeProcess[]): boolean {
+  for (const session of deadCachedSessions(processCache)) {
+    const dead = processCache.get(session);
+    processCache.delete(session);
+    if (dead) evicted.push(dead);
+  }
+  if (retainedSlots() < MAX_CACHED_CLAUDE_PROCESSES) return true;
+  if (spawning.size >= MAX_CACHED_CLAUDE_PROCESSES) return false;
+  makeRoomForWorker(evicted);
+  return retainedSlots() < MAX_CACHED_CLAUDE_PROCESSES;
+}
 
 async function withManagerLock<T>(operation: () => Promise<T> | T): Promise<T> {
   const previous = managerTail;
@@ -1465,79 +1808,343 @@ async function expireProcess(sessionId: string, worker: ClaudeProcess): Promise<
 }
 
 /** Drop a worker from the warm cache (if it is still there) and close it. */
-async function discardProcess(acquired: AcquiredProcess): Promise<void> {
+async function discardProcess(acquired: AcquiredProcess, force = false): Promise<void> {
   const { sessionId, worker } = acquired;
   if (sessionId && processCache.get(sessionId) === worker) {
     await withManagerLock(() => {
       if (processCache.get(sessionId) === worker) processCache.delete(sessionId);
     });
   }
-  await worker.close();
+  await worker.close(force);
+}
+
+/** Drop a worker from the cache now and close it without delaying the turn's reply. */
+function discardProcessInBackground(acquired: AcquiredProcess): void {
+  const { sessionId, worker } = acquired;
+  if (sessionId && processCache.get(sessionId) === worker) processCache.delete(sessionId);
+  void worker.close().catch(() => {});
+}
+
+function abortPrewarm(pending: PendingPrewarm): void {
+  pending.controller.abort();
+  void pending.promise.then((worker) => worker?.close());
+}
+
+/** Cache keys whose worker can no longer serve, so eviction does not count them. */
+export function deadCachedSessions(cache: ReadonlyMap<string, { isAlive(): boolean }>): string[] {
+  return [...cache].filter(([, worker]) => !worker.isAlive()).map(([session]) => session);
+}
+
+/**
+ * Evict idle cached or prewarming workers until total retained slots fit below
+ * the cap, appending evicted workers to `evicted` instead of closing them.
+ *
+ * A close waits for the child to exit — stdin EOF, then a SIGTERM grace period —
+ * and this runs inside the manager lock that a turn's spawn also needs, so
+ * awaiting it made one session's reply wait on another session's shutdown.
+ * Callers close the returned workers after releasing the lock. The slot is
+ * released here, so a closing worker is simply no longer retained.
+ */
+function makeRoomForWorker(evicted: ClaudeProcess[]): void {
+  // A worker whose child exited cannot serve anything, but it still occupies a
+  // slot and its `lastUsed` can make eviction close a live, older worker of
+  // another session instead — the exact cache miss this cache exists to avoid.
+  for (const session of deadCachedSessions(processCache)) {
+    const dead = processCache.get(session);
+    processCache.delete(session);
+    if (dead) evicted.push(dead);
+  }
+  while (retainedSlots() >= MAX_CACHED_CLAUDE_PROCESSES) {
+    const oldestPrewarm = [...prewarming.entries()].sort((left, right) => left[1].createdAt - right[1].createdAt)[0];
+    const oldestIdle = [...processCache.entries()]
+      .filter(([, worker]) => !worker.busy)
+      .sort((left, right) => left[1].lastUsed - right[1].lastUsed)[0];
+    if (!oldestPrewarm && !oldestIdle) break;
+    if (oldestPrewarm && (!oldestIdle || oldestPrewarm[1].createdAt <= oldestIdle[1].lastUsed)) {
+      prewarming.delete(oldestPrewarm[0]);
+      abortPrewarm(oldestPrewarm[1]);
+    } else if (oldestIdle) {
+      processCache.delete(oldestIdle[0]);
+      evicted.push(oldestIdle[1]);
+    }
+  }
+}
+
+/** Close workers evicted under the manager lock, now that the lock is released. */
+async function closeEvicted(evicted: ClaudeProcess[]): Promise<void> {
+  if (evicted.length === 0) return;
+  await Promise.allSettled(evicted.map((worker) => worker.close()));
+}
+
+function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(signal.reason ?? new Error("Claude Code request aborted"));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new Error("Claude Code request aborted"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+/**
+ * After a tool_use turn discards its tainted worker, start booting and
+ * pre-replaying a clean replacement while Pi executes the requested tool(s).
+ */
+async function startPrewarm(
+  sessionId: string,
+  input: RunClaudeInput,
+  plan: ClaudeLaunchPlan,
+  message: NativeMessage,
+): Promise<void> {
+  const prefixFrames: NativeFrame[] = [
+    ...input.frames.map((frame): NativeFrame => (frame.type === "user" ? { ...frame, shouldQuery: false as const } : frame)),
+    { type: "assistant", message: { role: "assistant", content: message.content } },
+  ];
+  const tipHash = frameHistoryHash(prefixFrames);
+
+  const scheduling: ClaudeProcess[] = [];
+  await withManagerLock(async () => {
+    if (processCache.has(sessionId)) return;
+    const previous = prewarming.get(sessionId);
+    if (previous) {
+      prewarming.delete(sessionId);
+      abortPrewarm(previous);
+    }
+    if (!claimSlot(scheduling)) return;
+
+    const controller = new AbortController();
+    const prewarmInput: RunClaudeInput = {
+      ...input,
+      signal: controller.signal,
+      onEvent: undefined,
+      onRateLimit: undefined,
+    };
+    const promise = (async (): Promise<ClaudeProcess | undefined> => {
+      let worker: ClaudeProcess | undefined;
+      try {
+        worker = await ClaudeProcess.create(prewarmInput, plan);
+        await worker.replayPrefix(prefixFrames, controller.signal);
+        if (controller.signal.aborted || !worker.isAlive() || worker.isExpired()) {
+          await worker.close();
+          return undefined;
+        }
+        return worker;
+      } catch {
+        await worker?.close();
+        return undefined;
+      }
+    })();
+
+    const pending: PendingPrewarm = {
+      fingerprint: plan.fingerprint,
+      tipHash,
+      createdAt: Date.now(),
+      claimed: false,
+      controller,
+      promise,
+    };
+    prewarming.set(sessionId, pending);
+
+    void promise.then(async (worker) => {
+      const stored: ClaudeProcess[] = [];
+      const store = await withManagerLock(async () => {
+        if (pending.claimed) return true;
+        if (prewarming.get(sessionId) !== pending) return false;
+        prewarming.delete(sessionId);
+        if (!worker || !worker.isAlive() || worker.isExpired() || processCache.has(sessionId)) return false;
+        if (!claimSlot(stored)) return false;
+        processCache.set(sessionId, worker);
+        worker.armExpiryTimer(() => {
+          void expireProcess(sessionId, worker);
+        });
+        return true;
+      });
+      // Already off the reply path: this runs from the prewarm promise.
+      await closeEvicted(stored);
+      if (!store) await worker?.close();
+    });
+  });
+  // Never hold a reply on an evicted worker's shutdown; its slot is already free.
+  void closeEvicted(scheduling);
 }
 
 async function acquireProcess(input: RunClaudeInput, plan: ClaudeLaunchPlan): Promise<AcquiredProcess> {
-  return withManagerLock(async () => {
-    const sessionId = input.sessionId;
-    const cached = sessionId ? processCache.get(sessionId) : undefined;
-    if (cached && !cached.busy) {
-      cached.clearExpiryTimer();
-      if (
-        cached.isAlive() &&
-        !cached.isExpired() &&
-        cached.fingerprint === plan.fingerprint &&
-        cached.canContinue(input)
-      ) {
-        cached.busy = true;
-        return { worker: cached, retained: true, continuation: true, sessionId };
-      }
-      processCache.delete(sessionId!);
-      await cached.close();
-    }
+  const sessionId = input.sessionId;
+  const expectedPrefix = sessionId && input.frames.length > 0 ? frameHistoryHash(input.frames.slice(0, -1)) : undefined;
 
-    // A concurrent request must not mutate the cached conversation. It gets a
-    // one-shot process, as does a request without Pi's stable session ID.
-    const retain = !!sessionId && !cached?.busy;
-    if (retain) {
-      while (processCache.size >= MAX_CACHED_CLAUDE_PROCESSES) {
-        const victim = [...processCache.entries()]
-          .filter(([, worker]) => !worker.busy)
-          .sort((left, right) => left[1].lastUsed - right[1].lastUsed)[0];
-        if (!victim) break;
-        processCache.delete(victim[0]);
-        await victim[1].close();
-      }
+  // Claim a matching in-flight prewarm (or cancel a stale one) before waiting
+  // outside the manager lock so other sessions are never blocked.
+  const claimed = await withManagerLock(() => {
+    if (!sessionId) return undefined;
+    const pending = prewarming.get(sessionId);
+    if (!pending) return undefined;
+    const cached = processCache.get(sessionId);
+    if (cached?.busy) return undefined;
+    prewarming.delete(sessionId);
+    if (pending.fingerprint === plan.fingerprint && expectedPrefix === pending.tipHash) {
+      pending.claimed = true;
+      return pending;
     }
-
-    const worker = await ClaudeProcess.create(input, plan);
-    worker.busy = true;
-    const retained = retain && processCache.size < MAX_CACHED_CLAUDE_PROCESSES;
-    if (retained) processCache.set(sessionId!, worker);
-    return { worker, retained, continuation: false, sessionId };
+    abortPrewarm(pending);
+    return undefined;
   });
+
+  if (claimed && sessionId) {
+    let prewarmed: ClaudeProcess | undefined;
+    try {
+      prewarmed = await awaitWithSignal(claimed.promise, input.signal);
+    } catch (error) {
+      abortPrewarm(claimed);
+      throw error;
+    }
+    if (prewarmed && prewarmed.isAlive() && !prewarmed.isExpired() && prewarmed.canContinue(input)) {
+      const replacing: ClaudeProcess[] = [];
+      const adopted = await withManagerLock(async () => {
+        const cached = processCache.get(sessionId);
+        if (cached) {
+          if (cached.busy) return undefined;
+          processCache.delete(sessionId);
+          replacing.push(cached);
+        }
+        prewarmed!.busy = true;
+        const retained = claimSlot(replacing);
+        if (retained) processCache.set(sessionId, prewarmed!);
+        return { worker: prewarmed!, retained, continuation: true, sessionId };
+      });
+      void closeEvicted(replacing);
+      if (adopted) return adopted;
+    }
+    await prewarmed?.close();
+  }
+
+  const replacing: ClaudeProcess[] = [];
+  const reserved = await withManagerLock(
+    (): { continuation?: ClaudeProcess; key: string; retain: boolean; reservation?: PendingSpawn } => {
+      const cached = sessionId ? processCache.get(sessionId) : undefined;
+      if (cached && !cached.busy) {
+        cached.clearExpiryTimer();
+        if (
+          cached.isAlive() &&
+          !cached.isExpired() &&
+          cached.fingerprint === plan.fingerprint &&
+          cached.canContinue(input)
+        ) {
+          cached.busy = true;
+          return { continuation: cached, key: "", retain: false };
+        }
+        processCache.delete(sessionId!);
+        replacing.push(cached);
+      }
+
+      // A concurrent request must not mutate the cached conversation. It gets a
+      // one-shot process, as does a request without Pi's stable session ID and one
+      // whose slot is already reserved by a cold spawn that is still booting.
+      const key = sessionId ?? "";
+      const retain = !!sessionId && !cached?.busy && !spawning.has(key);
+      const reservation = retain && claimSlot(replacing) ? reserveSlot(key) : undefined;
+      return { key, retain, reservation };
+    },
+  );
+  void closeEvicted(replacing);
+  if (reserved.continuation) {
+    return { worker: reserved.continuation, retained: true, continuation: true, sessionId };
+  }
+
+  // Boot the child outside the manager lock. An auth probe, a relay bind, and a
+  // process spawn take long enough that holding the lock here made one session's
+  // turn wait for another session's worker to start; the slot reserved above
+  // keeps the cache cap honest while the child boots.
+  const reservation = reserved.reservation;
+  let worker: ClaudeProcess;
+  try {
+    worker = await ClaudeProcess.create(input, plan);
+  } catch (error) {
+    if (reservation) await withManagerLock(() => releaseSlot(reserved.key, reservation));
+    throw error;
+  }
+  worker.busy = true;
+  try {
+    return await withManagerLock((): AcquiredProcess => {
+      let retained = false;
+      if (reservation) {
+        // The reservation already held the slot, so registration cannot exceed
+        // the cap. A session that closed while this child booted must not be
+        // cached: its cleanup already ran, so the caller closes this worker.
+        const cancelled = reservation.cancelled;
+        releaseSlot(reserved.key, reservation);
+        retained = !cancelled;
+      } else if (reserved.retain && retainedSlots() < MAX_CACHED_CLAUDE_PROCESSES) {
+        retained = true;
+      }
+      // A prewarm that finished while this child booted already owns the slot;
+      // caching this worker over it would leave that one unreachable and never closed.
+      if (retained && processCache.has(sessionId!)) retained = false;
+      if (retained) processCache.set(sessionId!, worker);
+      return { worker, retained, continuation: false, sessionId };
+    });
+  } catch (error) {
+    // Nothing the callback can throw today, but a child spawned outside the
+    // lock must not be orphaned with its relay still listening if that changes.
+    if (reservation) await withManagerLock(() => releaseSlot(reserved.key, reservation));
+    await worker.close(true);
+    throw error;
+  }
 }
 
 /** Close warm Claude processes for one Pi session, or all sessions. */
 export async function closeClaudeProcesses(sessionId?: string): Promise<void> {
-  const workers = await withManagerLock(() => {
+  const { workers, pending } = await withManagerLock(() => {
+    // A child that is still booting is not in the cache yet, so it cannot be
+    // closed here. Marking it abandoned keeps the worker that lands from being
+    // cached after its session was already cleaned up.
+    if (sessionId) {
+      const booting = spawning.get(sessionId);
+      if (booting) booting.cancelled = true;
+    } else {
+      for (const booting of spawning.values()) booting.cancelled = true;
+    }
     if (sessionId) {
       const worker = processCache.get(sessionId);
       processCache.delete(sessionId);
-      return worker ? [worker] : [];
+      const prewarm = prewarming.get(sessionId);
+      prewarming.delete(sessionId);
+      return { workers: worker ? [worker] : [], pending: prewarm ? [prewarm] : [] };
     }
-    const all = [...processCache.values()];
+    const allWorkers = [...processCache.values()];
     processCache.clear();
-    return all;
+    const allPending = [...prewarming.values()];
+    prewarming.clear();
+    return { workers: allWorkers, pending: allPending };
   });
-  await Promise.allSettled(workers.map((worker) => worker.close()));
+  for (const item of pending) item.controller.abort();
+  const prewarmed = await Promise.allSettled(pending.map((item) => item.promise));
+  const extra = prewarmed.flatMap((result) => (result.status === "fulfilled" && result.value ? [result.value] : []));
+  await Promise.allSettled([...workers, ...extra].map((worker) => worker.close(worker.busy)));
 }
 
 /** Test/debug visibility without exposing child processes themselves. */
 export function cachedClaudeProcessCount(): number {
-  return processCache.size;
+  return processCache.size + prewarming.size;
+}
+
+/** How many children are booting, so a test can observe the slot reservation. */
+export function pendingSpawnCount(): number {
+  return spawning.size;
 }
 
 registerSessionResourceCleanup((sessionId) => {
   void closeClaudeProcesses(sessionId);
+  // The last turn is often the failing one, so its trace line must land.
+  void flushTraces();
 });
 
 export async function runClaudeRequest(input: RunClaudeInput): Promise<RunClaudeOutput> {
@@ -1558,14 +2165,26 @@ export async function runClaudeRequest(input: RunClaudeInput): Promise<RunClaude
         void expireProcess(acquired.sessionId!, acquired.worker);
       });
     } else {
-      await discardProcess(acquired);
+      // Don't hold the reply while the worker flushes telemetry and exits.
+      discardProcessInBackground(acquired);
+      if (
+        acquired.retained &&
+        acquired.sessionId &&
+        !input.signal?.aborted &&
+        output.message.content.some((block) => block.type === "tool_use")
+      ) {
+        await startPrewarm(acquired.sessionId, input, plan, output.message);
+      }
     }
     return output;
   } catch (error) {
-    await discardProcess(acquired);
+    await discardProcess(acquired, true);
     // A warm process can hold stale hidden state. If it failed before streaming
     // or reaching the API, nothing was shown or charged, so replay once on a fresh process.
-    if (acquired.continuation && !acquired.worker.startedOutput && !input.signal?.aborted) {
+    if (
+      !(error instanceof FrameTooLargeError) &&
+      acquired.continuation && !acquired.worker.startedOutput && !input.signal?.aborted
+    ) {
       return runClaudeRequest(input);
     }
     throw error;

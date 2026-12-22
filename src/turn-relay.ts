@@ -1,6 +1,7 @@
 import * as http from "node:http";
 import * as https from "node:https";
 import { randomBytes } from "node:crypto";
+import * as net from "node:net";
 import type { AddressInfo } from "node:net";
 import type { AnthropicStreamEvent, NativeContentBlock, NativeMessage } from "./native-types.ts";
 
@@ -19,7 +20,11 @@ export class AnthropicCapture {
   private readonly decoder = new TextDecoder();
   private readonly argumentsByIndex = new Map<number, string>();
 
-  constructor(private readonly onEvent?: (event: AnthropicStreamEvent) => void) {}
+  private readonly onEvent?: (event: AnthropicStreamEvent) => void;
+
+  constructor(onEvent?: (event: AnthropicStreamEvent) => void) {
+    this.onEvent = onEvent;
+  }
 
   feed(chunk: Uint8Array): void {
     this.pending += this.decoder.decode(chunk, { stream: true });
@@ -115,6 +120,41 @@ const STRIPPED_REQUEST_HEADERS = new Set([
 const STRIPPED_RESPONSE_HEADERS = new Set(["connection", "transfer-encoding", "server", "date"]);
 
 /**
+ * Pi request headers the relay may add to Claude Code's request, so a local
+ * gateway on the upstream path can match the request to its Pi session.
+ * This is an allowlist of metadata names: Pi's provider headers can also carry
+ * credentials (`x-api-key`, `x-auth-token`, `x-goog-api-key`, ...), and those
+ * must never reach the upstream. The relay never replaces a header Claude Code
+ * already sent.
+ */
+const FORWARDED_PI_HEADER = /^(?:x-bili-plugin(?:-[a-z0-9-]+)?|x-session-id|x-request-id)$/u;
+
+function forwardablePiHeaders(headers: Record<string, string | null | undefined> | undefined): Array<[string, string]> {
+  const out: Array<[string, string]> = [];
+  for (const [rawName, value] of Object.entries(headers ?? {})) {
+    const name = rawName.toLowerCase();
+    if (typeof value === "string" && FORWARDED_PI_HEADER.test(name)) out.push([name, value]);
+  }
+  return out;
+}
+
+/**
+ * Per-address connect budget for Node's Happy Eyeballs. The 250 ms default
+ * abandons IPv4 handshakes that need a retransmitted SYN; api.anthropic.com has
+ * a single IPv4 address, so on hosts without an IPv6 route the request then
+ * fails with AggregateError [ETIMEDOUT, ENETUNREACH]. 5 s covers two SYN
+ * retransmissions (~1 s and ~3 s). A larger process default is kept.
+ * https://github.com/nodejs/node/issues/54359
+ */
+const MIN_CONNECT_ATTEMPT_TIMEOUT_MS = 5_000;
+
+// Workers are short-lived around tool calls. Keep the upstream connection
+// pool separate from their local relays, with a small, short-lived idle pool.
+const agentOptions = { keepAlive: true, maxFreeSockets: 2, timeout: 5_000 };
+const httpAgent = new http.Agent(agentOptions);
+const httpsAgent = new https.Agent(agentOptions);
+
+/**
  * Describe a relay failure without losing what Node puts outside `message`:
  * connection errors carry their reason in `code`, and a connection attempt to
  * every address of a host fails with an `AggregateError` that has no message.
@@ -133,8 +173,14 @@ export function describeFailure(error: unknown): string {
 export class TurnRelay {
   capture: AnthropicCapture;
   used = false;
+  /**
+   * The rewritten body reached the upstream request, so this turn may be charged.
+   * A request that was received but failed our rewriting never got here.
+   */
+  forwarded = false;
   denied = 0;
   status?: number;
+  planResetAt?: number;
   requestId?: string;
   failure?: string;
   /** The upstream request failed before Anthropic sent a response status. */
@@ -148,19 +194,27 @@ export class TurnRelay {
   private readonly server: http.Server;
   private readonly sockets = new Set<Destroyable>();
   private readonly active = new Set<Promise<void>>();
-  private cancelled = false;
+  /**
+   * Disarmed until a turn arms it. A prewarmed worker's relay is listening long
+   * before any turn begins, and a request arriving then would otherwise be
+   * forwarded without our rewriting or headers and be charged to the account.
+   */
+  private cancelled = true;
   private closed = false;
   private baseUrl?: string;
   private transformRequest?: (body: Buffer) => Buffer;
   private requestBetas: string[] = [];
+  private piHeaders: Array<[string, string]> = [];
+  private readonly timeoutMs: number;
 
   constructor(
     upstream = "https://api.anthropic.com",
-    private readonly timeoutMs = 180_000,
+    timeoutMs = 180_000,
     onEvent?: (event: AnthropicStreamEvent) => void,
     transformRequest?: (body: Buffer) => Buffer,
     requestBetas: string[] = [],
   ) {
+    this.timeoutMs = timeoutMs;
     this.upstream = new URL(upstream);
     const loopback = ["127.0.0.1", "::1", "localhost"].includes(this.upstream.hostname);
     if (
@@ -186,13 +240,17 @@ export class TurnRelay {
     onEvent?: (event: AnthropicStreamEvent) => void,
     transformRequest?: (body: Buffer) => Buffer,
     requestBetas: string[] = [],
+    piHeaders?: Record<string, string | null | undefined>,
   ): void {
     if (this.closed) throw new Error("Claude Code turn relay is closed");
     if (this.active.size > 0) throw new Error("Claude Code turn relay still has an active request");
     this.capture = new AnthropicCapture(onEvent);
     this.used = false;
+    this.forwarded = false;
     this.denied = 0;
+    this.piHeaders = forwardablePiHeaders(piHeaders);
     this.status = undefined;
+    this.planResetAt = undefined;
     this.requestId = undefined;
     this.failure = undefined;
     this.upstreamFailed = false;
@@ -206,7 +264,9 @@ export class TurnRelay {
 
   /** Disarm the current turn without closing the worker-scoped HTTP server. */
   finishTurn(): void {
-    if (this.cancelled) return;
+    // Idempotent, and it must also run when no turn was ever armed: a denied
+    // request can leave an idle keep-alive socket that would hold `close()`
+    // open, and a prewarmed worker is legitimate to close without a turn.
     this.cancelled = true;
     for (const socket of this.sockets) socket.destroy(new Error("Claude Code request aborted"));
     this.sockets.clear();
@@ -279,6 +339,14 @@ export class TurnRelay {
     this.sockets.add(response);
 
     let upstreamRequest: http.ClientRequest | undefined;
+    let upstreamResponse: http.IncomingMessage | undefined;
+    const upstreamTransport: Destroyable = {
+      destroy(error) {
+        // Node returns the socket to the agent when the response ends. A
+        // different turn may already own it while this relay is still draining.
+        if (!upstreamResponse?.readableEnded || !upstreamResponse.complete) upstreamRequest?.destroy(error);
+      },
+    };
     try {
       let body = await this.readBody(request);
       this.originalRequestBody = Buffer.from(body);
@@ -289,6 +357,9 @@ export class TurnRelay {
       const headers: http.OutgoingHttpHeaders = {};
       for (const [name, value] of Object.entries(request.headers)) {
         if (!STRIPPED_REQUEST_HEADERS.has(name.toLowerCase()) && value !== undefined) headers[name] = value;
+      }
+      for (const [name, value] of this.piHeaders) {
+        if (headers[name] === undefined) headers[name] = value;
       }
       headers["accept-encoding"] = "identity";
       headers["content-length"] = body.length;
@@ -305,8 +376,10 @@ export class TurnRelay {
       }
 
       const pathPrefix = this.upstream.pathname.replace(/\/$/u, "");
-      const transport = this.upstream.protocol === "https:" ? https : http;
-      upstreamRequest = transport.request({
+      const secure = this.upstream.protocol === "https:";
+      const transport = secure ? https : http;
+      const options: https.RequestOptions & Pick<net.TcpNetConnectOpts, "autoSelectFamilyAttemptTimeout"> = {
+        agent: secure ? httpsAgent : httpAgent,
         protocol: this.upstream.protocol,
         hostname: this.upstream.hostname,
         port: this.upstream.port || undefined,
@@ -314,16 +387,28 @@ export class TurnRelay {
         path: `${pathPrefix}/v1/messages${requestUrl.search}`,
         headers,
         timeout: this.timeoutMs,
-      });
-      this.sockets.add(upstreamRequest);
+        autoSelectFamilyAttemptTimeout: Math.max(
+          MIN_CONNECT_ATTEMPT_TIMEOUT_MS,
+          net.getDefaultAutoSelectFamilyAttemptTimeout(),
+        ),
+      };
+      upstreamRequest = transport.request(options);
+      this.sockets.add(upstreamTransport);
 
-      const upstreamResponse = await new Promise<http.IncomingMessage>((resolve, reject) => {
-        upstreamRequest!.once("response", resolve);
+      upstreamResponse = await new Promise<http.IncomingMessage>((resolve, reject) => {
+        upstreamRequest!.once("response", (incoming) => {
+          upstreamResponse = incoming;
+          resolve(incoming);
+        });
         upstreamRequest!.once("error", reject);
+        this.forwarded = true;
         upstreamRequest!.end(body);
       });
-      this.sockets.add(upstreamResponse);
       this.status = upstreamResponse.statusCode;
+      if (this.status === 429 && upstreamResponse.headers["anthropic-ratelimit-unified-status"] === "rejected") {
+        const reset = upstreamResponse.headers["anthropic-ratelimit-unified-reset"];
+        if (typeof reset === "string" && /^\d+$/u.test(reset)) this.planResetAt = Number(reset);
+      }
       this.requestId =
         String(upstreamResponse.headers["request-id"] ?? upstreamResponse.headers["x-request-id"] ?? "") || undefined;
 
@@ -350,10 +435,10 @@ export class TurnRelay {
       if (!response.headersSent) response.writeHead(this.cancelled ? 499 : 502).end();
       else response.destroy();
     } finally {
-      if (upstreamRequest) this.sockets.delete(upstreamRequest);
+      this.sockets.delete(upstreamTransport);
       this.sockets.delete(request);
       this.sockets.delete(response);
-      upstreamRequest?.destroy();
+      upstreamTransport.destroy();
     }
   }
 

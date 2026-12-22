@@ -6,7 +6,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/earendil-works/pi-claude-code.git"
+    "url": "git+https://github.com/huaxel/pi-claude-code.git"
   },
   "publishConfig": {
     "access": "public"
@@ -29,8 +29,9 @@
     ]
   },
   "scripts": {
-    "test": "node --experimental-transform-types --test tests/*.test.ts",
-    "check": "tsc --noEmit"
+    "test": "node --test tests/*.test.ts",
+    "check": "tsc --noEmit",
+    "trace:report": "node src/trace-report.ts"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
@@ -44,5 +45,8 @@
   },
   "engines": {
     "node": ">=22.19.0"
+  },
+  "dependencies": {
+    "@juanbenjumea/pi-agent-runtime": "0.2.0"
   }
 }
